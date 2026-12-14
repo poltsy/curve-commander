@@ -16,10 +16,16 @@ const (
 	CriticalFanSpeed = 100
 )
 
+type PowerLimitConfig struct {
+	GPUIndex int `json:"gpu_index"`
+	LimitW   int `json:"limit_w"` // unit: watts (NVML APIs take milliwatts)
+}
+
 type Config struct {
 	TimeToUpdate      int                `json:"time_to_update"`
 	TemperatureRanges []TemperatureRange `json:"temperature_ranges"`
 	CriticalTemp      int                `json:"critical_temp,omitempty"`
+	PowerLimits       []PowerLimitConfig `json:"power_limits,omitempty"`
 }
 
 type TemperatureRange struct {
@@ -142,6 +148,15 @@ func loadConfiguration(configPath string) (Config, error) {
 		log.Printf("INFO: critical_temp not set, defaulting to %d°C.", config.CriticalTemp)
 	}
 
+	for i, pl := range config.PowerLimits {
+		if pl.GPUIndex < 0 {
+			return config, fmt.Errorf("power_limits[%d]: gpu_index (%d) must be non-negative", i, pl.GPUIndex)
+		}
+		if pl.LimitW <= 0 {
+			return config, fmt.Errorf("power_limits[%d]: limit_w (%d) must be a positive value in watts", i, pl.LimitW)
+		}
+	}
+
 	log.Println("INFO: Configuration loaded and validated.")
 	return config, nil
 }
@@ -233,12 +248,61 @@ func initializeDevices() (count int, fanCounts []int, prevFanSpeeds [][]int, err
 		initializedDevices++
 	}
 
-	if initializedDevices == 0 && count > 0 {
-		return count, fanCounts, prevFanSpeeds, fmt.Errorf("found %d devices, but failed to initialize any for monitoring/control", count)
+	fanless := initializedDevices == 0 && count > 0
+	if fanless {
+		log.Printf("WARN: Found %d NVIDIA device(s), but none report controllable fans (passively cooled or unsupported). Continuing in power-limit-only mode.", count)
 	}
 
-	log.Printf("INFO: Device initialization complete. Monitoring %d devices.", initializedDevices)
+	log.Printf("INFO: Device initialization complete. %d device(s) with fan control; %d device(s) without controllable fans.", initializedDevices, count-initializedDevices)
 	return count, fanCounts, prevFanSpeeds, nil
+}
+
+func applyPowerLimit(config Config, count int) {
+	if len(config.PowerLimits) == 0 {
+		log.Println("INFO: No power limits configured.")
+		return
+	}
+
+	for _, pl := range config.PowerLimits {
+		if pl.GPUIndex >= count {
+			log.Printf("WARN: Power limit gpu_index %d is out of range (found %d devices). Skipping.", pl.GPUIndex, count)
+			continue
+		}
+
+		device, ret := nvml.DeviceGetHandleByIndex(pl.GPUIndex)
+		if ret != nvml.SUCCESS {
+			log.Printf("WARN: Unable to get handle for device %d: cannot set power limit. %v", pl.GPUIndex, nvml.ErrorString(ret))
+			continue
+		}
+
+		minMW, maxMW, ret := nvml.DeviceGetPowerManagementLimitConstraints(device)
+		if ret != nvml.SUCCESS {
+			log.Printf("WARN: Unable to get power limit constraints for device %d: cannot set power limit. %v", pl.GPUIndex, nvml.ErrorString(ret))
+			continue
+		}
+
+		limitMW := int64(pl.LimitW) * 1000 // convert user-specified watts → milliwatts for NVML
+		if limitMW < int64(minMW) {
+			log.Printf("INFO: Requested power limit %d W for GPU %d is below minimum (%d mW). Clamping to minimum.", pl.LimitW, pl.GPUIndex, minMW)
+			limitMW = int64(minMW)
+		} else if limitMW > int64(maxMW) {
+			log.Printf("INFO: Requested power limit %d W for GPU %d exceeds maximum (%d mW). Clamping to maximum.", pl.LimitW, pl.GPUIndex, maxMW)
+			limitMW = int64(maxMW)
+		}
+
+		// Read the current limit before overwriting it: NVML does not tell us
+		// what the old value was, and the log should show it honestly.
+		originalMW, limRet := nvml.DeviceGetPowerManagementLimit(device)
+
+		ret = nvml.DeviceSetPowerManagementLimit(device, uint32(limitMW))
+		if ret != nvml.SUCCESS {
+			log.Printf("ERROR: Unable to set power limit for GPU %d to %d W (%s).", pl.GPUIndex, pl.LimitW, nvml.ErrorString(ret))
+		} else if limRet == nvml.SUCCESS && int64(originalMW) != limitMW {
+			log.Printf("INFO: Set power limit for GPU %d to %d W (was %d W).", pl.GPUIndex, limitMW/1000, originalMW/1000)
+		} else {
+			log.Printf("INFO: Set power limit for GPU %d to %d W.", pl.GPUIndex, limitMW/1000)
+		}
+	}
 }
 
 func resetFansToAuto(count int, fanCounts []int) {
@@ -434,6 +498,8 @@ func run() int {
 		return 1
 	}
 
+	applyPowerLimit(config, count)
+
 	hasControllableFans := false
 	for _, fc := range fanCounts {
 		if fc > 0 {
@@ -443,7 +509,7 @@ func run() int {
 	}
 
 	if !hasControllableFans {
-		log.Println("INFO: No devices with controllable fans were found or initialized. Exiting.")
+		log.Println("INFO: No devices with controllable fans found; running in power-limit-only mode. Exiting cleanly.")
 		return 0
 	}
 
@@ -463,6 +529,7 @@ func run() int {
 
 	runMonitoringLoop(config, count, fanCounts, prevFanSpeeds, stopChan)
 
+	// Note: power limits are intentionally NOT reset on shutdown.
 	resetFansToAuto(count, fanCounts)
 
 	log.Println("INFO: Graceful shutdown complete.")

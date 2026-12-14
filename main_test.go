@@ -655,3 +655,86 @@ func TestLoadConfiguration_NonContiguousRanges(t *testing.T) {
 		t.Error("Expected error for non-contiguous ranges, got nil")
 	}
 }
+
+func TestLoadConfiguration_ValidPowerLimits(t *testing.T) {
+	content := `{
+		"time_to_update": 5,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		],
+		"power_limits": [
+			{"gpu_index": 0, "limit_w": 250},
+			{"gpu_index": 1, "limit_w": 300}
+		]
+	}`
+	configPath := createTempConfig(t, content)
+
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+
+	if len(config.PowerLimits) != 2 {
+		t.Errorf("PowerLimits length = %d, want 2", len(config.PowerLimits))
+	}
+	if config.PowerLimits[0].GPUIndex != 0 || config.PowerLimits[0].LimitW != 250 {
+		t.Errorf("First power limit = %+v, want {0, 250}", config.PowerLimits[0])
+	}
+	if config.PowerLimits[1].GPUIndex != 1 || config.PowerLimits[1].LimitW != 300 {
+		t.Errorf("Second power limit = %+v, want {1, 300}", config.PowerLimits[1])
+	}
+}
+
+func TestLoadConfiguration_PowerLimitZeroW(t *testing.T) {
+	content := `{
+		"time_to_update": 5,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		],
+		"power_limits": [
+			{"gpu_index": 0, "limit_w": 0}
+		]
+	}`
+	configPath := createTempConfig(t, content)
+
+	_, err := loadConfiguration(configPath)
+	if err == nil {
+		t.Error("Expected error for limit_w = 0, got nil")
+	}
+}
+
+func TestLoadConfiguration_PowerLimitNegativeW(t *testing.T) {
+	content := `{
+		"time_to_update": 5,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		],
+		"power_limits": [
+			{"gpu_index": 0, "limit_w": -100}
+		]
+	}`
+	configPath := createTempConfig(t, content)
+
+	_, err := loadConfiguration(configPath)
+	if err == nil {
+		t.Error("Expected error for negative limit_w, got nil")
+	}
+}
+
+func TestLoadConfiguration_PowerLimitNegativeGPUIndex(t *testing.T) {
+	content := `{
+		"time_to_update": 5,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		],
+		"power_limits": [
+			{"gpu_index": -1, "limit_w": 250}
+		]
+	}`
+	configPath := createTempConfig(t, content)
+
+	_, err := loadConfiguration(configPath)
+	if err == nil {
+		t.Error("Expected error for negative gpu_index, got nil")
+	}
+}
