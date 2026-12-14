@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"os"
 	"os/signal"
 	"strings"
@@ -47,6 +48,8 @@ type Config struct {
 	// session, so it must be asked for explicitly.
 	KillProcesses bool               `json:"kill_processes"`
 	PowerLimits   []PowerLimitConfig `json:"power_limits,omitempty"`
+	Ramp          bool               `json:"ramp"`
+	Curve         bool               `json:"curve"`
 }
 
 type TemperatureRange struct {
@@ -89,6 +92,49 @@ func loadConfig(file string) (Config, error) {
 	}
 	err = json.Unmarshal(data, &config)
 	return config, err
+}
+
+// rampSpeedForTemperature maps temperature to a fan speed by linearly
+// interpolating between the ranges' anchors (lower bound -> fan_speed).
+func rampSpeedForTemperature(temp int, ranges []TemperatureRange) int {
+	return easedSpeedForTemperature(temp, ranges, func(frac float64) float64 { return frac })
+}
+
+// curveSpeedForTemperature maps temperature to a fan speed along a true
+// S-curve: each segment's fraction is eased with a smoothstep (3f^2-2f^3),
+// so speed eases in and out at every anchor. Bounded and monotonic like the
+// ramp, just not at a constant rate.
+func curveSpeedForTemperature(temp int, ranges []TemperatureRange) int {
+	return easedSpeedForTemperature(temp, ranges, func(frac float64) float64 {
+		return frac * frac * (3 - 2*frac)
+	})
+}
+
+// easedSpeedForTemperature is the shared skeleton for both modes: flat
+// below the first anchor and at or above the last, eased interpolation in
+// between. Unlike getFanSpeedForTemperature it is stateless: the speed is a
+// pure function of temperature, so no hysteresis or previous speed is needed.
+// Validation guarantees ranges is non-empty with derived, increasing
+// MinTemperature bounds and speeds in [0, 100].
+func easedSpeedForTemperature(temp int, ranges []TemperatureRange, ease func(float64) float64) int {
+	if len(ranges) == 0 {
+		return 0
+	}
+	if temp <= ranges[0].MinTemperature {
+		return ranges[0].FanSpeed
+	}
+	if temp >= ranges[len(ranges)-1].MinTemperature {
+		return ranges[len(ranges)-1].FanSpeed
+	}
+	for i := 0; i < len(ranges)-1; i++ {
+		lo, hi := ranges[i], ranges[i+1]
+		if temp < hi.MinTemperature {
+			span := hi.MinTemperature - lo.MinTemperature
+			frac := ease(float64(temp-lo.MinTemperature) / float64(span))
+			return int(math.Round(float64(lo.FanSpeed) + frac*float64(hi.FanSpeed-lo.FanSpeed)))
+		}
+	}
+	return ranges[len(ranges)-1].FanSpeed
 }
 
 func getFanSpeedForTemperature(temp, prevSpeed int, ranges []TemperatureRange) int {
@@ -216,6 +262,10 @@ func loadConfiguration(configPath string) (Config, error) {
 	if config.MinHoldTime < 0 {
 		log.Printf("WARN: min_hold_time (%d) is negative, clamping to 0 (hold disabled).", config.MinHoldTime)
 		config.MinHoldTime = 0
+	}
+
+	if config.Ramp && config.Curve {
+		return config, fmt.Errorf("ramp and curve are mutually exclusive; enable only one")
 	}
 
 	if len(config.TemperatureRanges) == 0 {
@@ -730,7 +780,15 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 		criticalActive[i] = false
 
 		for fanIdx := 0; fanIdx < fanCounts[i]; fanIdx++ {
-			newFanSpeed := getFanSpeedForTemperature(tempInt, prevFanSpeeds[i][fanIdx], config.TemperatureRanges)
+			var newFanSpeed int
+			switch {
+			case config.Curve:
+				newFanSpeed = curveSpeedForTemperature(tempInt, config.TemperatureRanges)
+			case config.Ramp:
+				newFanSpeed = rampSpeedForTemperature(tempInt, config.TemperatureRanges)
+			default:
+				newFanSpeed = getFanSpeedForTemperature(tempInt, prevFanSpeeds[i][fanIdx], config.TemperatureRanges)
+			}
 			newFanSpeed = hold.resolve(i, fanIdx, prevFanSpeeds[i][fanIdx], newFanSpeed, time.Now())
 
 			if forceUpdate || newFanSpeed != prevFanSpeeds[i][fanIdx] {

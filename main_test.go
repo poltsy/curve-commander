@@ -1325,3 +1325,174 @@ func TestPlausibleTemperature(t *testing.T) {
 		})
 	}
 }
+
+func TestRampSpeedForTemperature(t *testing.T) {
+	ranges := standardRanges() // anchors: 0°C→30, 40°C→40, 60°C→70, 80°C→100
+
+	tests := []struct {
+		name     string
+		temp     int
+		expected int
+	}{
+		{"below first anchor clamps", -5, 30},
+		{"at first anchor", 0, 30},
+		{"midpoint of first segment", 20, 35},
+		{"rounds halves away from zero", 30, 38}, // 30 + 0.75*10 = 37.5
+		{"at anchor is exact", 40, 40},
+		{"midpoint of second segment", 50, 55},
+		{"at last anchor clamps to ceiling", 80, 100},
+		{"far above ceiling stays at ceiling", 150, 100},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := rampSpeedForTemperature(tt.temp, ranges); got != tt.expected {
+				t.Errorf("rampSpeedForTemperature(%d) = %d, want %d", tt.temp, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestRampSpeedForTemperature_Monotonic(t *testing.T) {
+	ranges := standardRanges()
+	prev := rampSpeedForTemperature(0, ranges)
+	for temp := 1; temp <= 200; temp++ {
+		got := rampSpeedForTemperature(temp, ranges)
+		if got < prev {
+			t.Fatalf("ramp speed dropped at %d°C: %d after %d", temp, got, prev)
+		}
+		if got < 0 || got > 100 {
+			t.Fatalf("ramp speed %d out of [0, 100] at %d°C", got, temp)
+		}
+		prev = got
+	}
+}
+
+func TestRampSpeedForTemperature_EmptyRanges(t *testing.T) {
+	if got := rampSpeedForTemperature(50, nil); got != 0 {
+		t.Errorf("rampSpeedForTemperature with empty ranges = %d, want 0", got)
+	}
+}
+
+func TestCurveSpeedForTemperature(t *testing.T) {
+	ranges := standardRanges() // anchors: 0°C→30, 40°C→40, 60°C→70, 80°C→100
+
+	// smoothstep(f) = f²(3-2f): eased toward the segment ends, so the curve
+	// hugs the cooler/hotter anchor speeds inside each segment.
+	tests := []struct {
+		name     string
+		temp     int
+		expected int
+	}{
+		{"below first anchor clamps", -5, 30},
+		{"at first anchor", 0, 30},
+		// frac=0.25 → smoothstep=0.15625 → 30 + 1.5625 = 31.5625 (ramp would give 33)
+		{"quarter into first segment eases low", 10, 32},
+		// smoothstep(0.5) = 0.5: the midpoint is shared with the ramp
+		{"midpoint of first segment", 20, 35},
+		{"at anchor is exact", 40, 40},
+		// frac=0.25 → 40 + 0.15625*30 = 44.6875 (ramp would give 48)
+		{"quarter into second segment eases low", 45, 45},
+		// frac=0.75 → 40 + 0.84375*30 = 65.3125 (ramp would give 63)
+		{"three quarters into second segment eases high", 55, 65},
+		{"at last anchor clamps to ceiling", 80, 100},
+		{"far above ceiling stays at ceiling", 150, 100},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := curveSpeedForTemperature(tt.temp, ranges); got != tt.expected {
+				t.Errorf("curveSpeedForTemperature(%d) = %d, want %d", tt.temp, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestCurveSpeedForTemperature_Monotonic(t *testing.T) {
+	ranges := standardRanges()
+	prev := curveSpeedForTemperature(0, ranges)
+	for temp := 1; temp <= 200; temp++ {
+		got := curveSpeedForTemperature(temp, ranges)
+		if got < prev {
+			t.Fatalf("curve speed dropped at %d°C: %d after %d", temp, got, prev)
+		}
+		if got < 0 || got > 100 {
+			t.Fatalf("curve speed %d out of [0, 100] at %d°C", got, temp)
+		}
+		prev = got
+	}
+}
+
+func TestCurveSpeedForTemperature_EmptyRanges(t *testing.T) {
+	if got := curveSpeedForTemperature(50, nil); got != 0 {
+		t.Errorf("curveSpeedForTemperature with empty ranges = %d, want 0", got)
+	}
+}
+
+func TestLoadConfiguration_CurveField(t *testing.T) {
+	content := `{
+		"time_to_update": 5,
+		"curve": true,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		]
+	}`
+	configPath := createTempConfig(t, content)
+
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if !config.Curve {
+		t.Error("Curve = false, want true")
+	}
+
+	// Omitted means step mode (the default).
+	configPath = createTempConfig(t, `{
+		"time_to_update": 5,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		]
+	}`)
+	config, err = loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.Curve {
+		t.Error("Curve = true, want false when omitted")
+	}
+}
+
+func TestLoadConfiguration_RampField(t *testing.T) {
+	configPath := createTempConfig(t, `{
+		"time_to_update": 5,
+		"ramp": true,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		]
+	}`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if !config.Ramp {
+		t.Error("Ramp = false, want true")
+	}
+	if config.Curve {
+		t.Error("Curve = true, want false when only ramp is set")
+	}
+}
+
+func TestLoadConfiguration_RampAndCurveMutuallyExclusive(t *testing.T) {
+	configPath := createTempConfig(t, `{
+		"time_to_update": 5,
+		"ramp": true,
+		"curve": true,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		]
+	}`)
+	if _, err := loadConfiguration(configPath); err == nil {
+		t.Error("loadConfiguration accepted ramp and curve together, want error")
+	}
+}

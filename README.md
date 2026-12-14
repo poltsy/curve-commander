@@ -110,27 +110,6 @@ Stops and removes the service, the unit, and the binary.
 
 ## Configuration
 
-Edit `config.json` with the following structure:
-
-```json
-{
-    "time_to_update": 5,
-    "min_hold_time": 0,
-    "temperature_ranges": [
-      { "max_temperature": 40, "fan_speed": 30, "hysteresis": 3 },
-      { "max_temperature": 60, "fan_speed": 40, "hysteresis": 3 },
-      { "max_temperature": 80, "fan_speed": 70, "hysteresis": 3 },
-      { "max_temperature": 100,"fan_speed": 100,"hysteresis": 3 }
-    ],
-    "critical_temp": 95,
-    "kill_processes": false,
-    "power_limits": [
-      { "gpu_index": 0, "limit_w": 250 },
-      { "gpu_index": 1, "limit_w": 300 }
-    ]
-}
-```
-
 ### Fields
 
 | Field | Type | Required | Description |
@@ -138,6 +117,8 @@ Edit `config.json` with the following structure:
 | `time_to_update` | int | No (default: 5) | Seconds between temperature checks. Values ≤ 0 are warned about and replaced with the default. |
 | `min_hold_time` | int | No (default: 0 = disabled) | Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, so a workload whose temperature keeps swinging holds the higher speed instead of ramping up and down (the acoustically less annoying option). Negative values are warned about and clamped to 0 (hold disabled). Complements `hysteresis` (temperature-domain damping) with time-domain damping. |
 | `temperature_ranges` | array of objects | Yes | Ordered ranges that map GPU temp to fan speed %. Each `max_temperature` must be greater than the previous range's. Lower bounds are derived, not configured: the first range covers everything below the second range's max, and each later range starts where the previous one ends. |
+| `ramp` | bool | No (false) | Ramped control: fan speed interpolates in a straight lines between the ranges' lower-bound anchors. Speed is a function of temperature => `hysteresis` unused. Mutually exclusive with `curve`. |
+| `curve` | bool | No (false) | True curve: each segment is eased with a smoothstep S-curve, slower near each anchor, fastest mid-segment. Speed is a function of temperature => `hysteresis` unused. Mutually exclusive with `ramp`. |
 | `critical_temp` | int | No (default: 88) | Temperature at which emergency cooling kicks in and fans go to 100 % (and running processes are terminated if `kill_processes` is enabled). Values ≤ 0 fall back to the default. When the driver exposes hardware thermal thresholds via NVML, `critical_temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold. Set this explicitly for your card. |
 | `kill_processes` | bool | No (default: false) | When a GPU reaches `critical_temp`, terminate all compute and graphics processes using it, in addition to pinning fans to 100 %. Off by default, because killing processes can take down a desktop session. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. |
 | `power_limits` | array of objects | No | Per-GPU power limit overrides. Each entry specifies a GPU index and the desired maximum power draw in **watts**. Values outside the device's supported range are clamped automatically. Omit or leave empty to skip power management entirely. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts. |
@@ -161,6 +142,32 @@ Older config files may still carry a `min_temperature` key; it is silently ignor
 | `limit_w` | int | Maximum power draw in **watts** (e.g., 250 = 250 W). Must be > 0. Automatically clamped to the GPU's supported min/max range. |
 
 > **Tip:** Find your GPU(s) with `nvidia-fan-control --list-gpus` or by checking each card in nvidia-settings.
+
+### Sample `config.json`:
+
+```json
+{
+    "time_to_update": 5,
+    "min_hold_time": 0,
+    "ramp": false,
+    "curve": false,
+    "temperature_ranges": [
+      { "max_temperature": 40, "fan_speed": 30, "hysteresis": 3 },
+      { "max_temperature": 60, "fan_speed": 40, "hysteresis": 3 },
+      { "max_temperature": 80, "fan_speed": 70, "hysteresis": 3 },
+      { "max_temperature": 100,"fan_speed": 100,"hysteresis": 3 }
+    ],
+    "critical_temp": 95,
+    "kill_processes": false,
+    "power_limits": [
+      { "gpu_index": 0, "limit_w": 250 },
+      { "gpu_index": 1, "limit_w": 300 }
+    ]
+}
+```
+> **Note (ramp/curve modes):** each `fan_speed` is an anchor at the lower bound, and the speed interpolates between, so the configured value is only commanded exactly at the boundary temperature. The first range's speed is only seen at or below its lower bound (0 °C by default), so at idle you'll read interpolated values above it.
+
+> Consecutive ranges with the **same** `fan_speed` can be used to produce a constant plateau spanning both (e.g. `{max: 40, speed: 50}` + `{max: 47, speed: 50}` holds 50 % up to 47 °C).
 
 ### Passively cooled / fanless GPUs
 If no GPU on the system exposes controllable fans (e.g. passively cooled cards), the tool degrades to **power-limit-only mode**: configured power limits are applied once (persisting in the driver exactly as they do in fan-control mode), then the process exits successfully with status 0. The shipped systemd unit uses `Restart=on-failure`, so a clean exit is *not* restarted so there is no restart loop. If you write your own unit with `Restart=always`, systemd will keep restarting a fanless system forever; use `Restart=on-failure` instead.
