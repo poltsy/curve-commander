@@ -136,6 +136,52 @@ func setupLogging() {
 	log.Println("INFO: Logging setup complete (journald).")
 }
 
+// maxDedupEntries caps the dedup table so a pathological message source (e.g.
+// PID churn during emergency cooling) can't grow memory without bound; when
+// the cap is hit the table is cleared and messages start being logged once
+// again.
+const maxDedupEntries = 8192
+
+// logDeduper suppresses log messages that would otherwise repeat every
+// monitoring cycle, keyed on the fully formatted message. It is the safety net
+// for error paths that can repeat with varying content; stateful conditions
+// (like the critical-temp threshold) are gated at the source instead, so a
+// condition that recurs after recovery is logged again.
+type logDeduper struct {
+	mu   sync.Mutex
+	seen map[string]bool
+}
+
+func newLogDeduper() *logDeduper {
+	return &logDeduper{seen: make(map[string]bool)}
+}
+
+func (d *logDeduper) logf(format string, args ...any) {
+	key := fmt.Sprintf(format, args...)
+	if d.remember(key) {
+		log.Printf(format, args...)
+	}
+}
+
+// remember records the key and reports whether it was new (true = caller
+// should emit the message; false = already seen, suppress it).
+func (d *logDeduper) remember(key string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.seen[key] {
+		return false
+	}
+	if len(d.seen) >= maxDedupEntries {
+		d.seen = make(map[string]bool)
+	}
+	d.seen[key] = true
+	return true
+}
+
+// dedupedLog is used for messages emitted from the monitoring loop, which runs
+// every time_to_update seconds and must not repeat itself.
+var dedupedLog = newLogDeduper()
+
 func loadConfiguration(configPath string) (Config, error) {
 	config, err := loadConfig(configPath)
 	if err != nil {
@@ -443,21 +489,31 @@ const killEscalationGrace = 10 * time.Second
 // goroutine (processDevices -> handleCriticalTemperature -> killGPUProcesses).
 var killAttempts = make(map[uint32]time.Time)
 
-func handleCriticalTemperature(device nvml.Device, deviceIdx int, fanCount int, temp int, prevFanSpeeds []int) {
-	log.Printf("CRITICAL: GPU %d temperature %d°C exceeds critical threshold! Activating emergency cooling.", deviceIdx, temp)
+// criticalActive records, per device, whether the previous cycle was already in
+// emergency mode, so the threshold-crossing CRITICAL message is logged on entry
+// only and again whenever the condition recovers and re-crosses. Sized in run();
+// only accessed from the monitoring loop's goroutine.
+var criticalActive []bool
 
+func handleCriticalTemperature(device nvml.Device, deviceIdx int, fanCount int, prevFanSpeeds []int) {
 	for fanIdx := 0; fanIdx < fanCount; fanIdx++ {
+		if prevFanSpeeds[fanIdx] == CriticalFanSpeed {
+			// Already at emergency speed; skip the redundant NVML writes and
+			// their per-cycle log lines.
+			continue
+		}
+
 		ret := nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_MANUAL)
 		if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
-			log.Printf("ERROR: Unable to set manual fan control policy for GPU %d Fan %d: %v", deviceIdx, fanIdx, nvml.ErrorString(ret))
+			dedupedLog.logf("ERROR: Unable to set manual fan control policy for GPU %d Fan %d: %v", deviceIdx, fanIdx, nvml.ErrorString(ret))
 			continue
 		}
 
 		ret = nvml.DeviceSetFanSpeed_v2(device, fanIdx, CriticalFanSpeed)
 		if ret != nvml.SUCCESS {
-			log.Printf("ERROR: Unable to set emergency fan speed for GPU %d Fan %d: %v", deviceIdx, fanIdx, nvml.ErrorString(ret))
+			dedupedLog.logf("ERROR: Unable to set emergency fan speed for GPU %d Fan %d: %v", deviceIdx, fanIdx, nvml.ErrorString(ret))
 		} else {
-			log.Printf("CRITICAL: GPU %d Fan %d set to %d%% (emergency)", deviceIdx, fanIdx, CriticalFanSpeed)
+			dedupedLog.logf("CRITICAL: GPU %d Fan %d set to %d%% (emergency)", deviceIdx, fanIdx, CriticalFanSpeed)
 			prevFanSpeeds[fanIdx] = CriticalFanSpeed
 		}
 	}
@@ -472,10 +528,10 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 	if ret == nvml.SUCCESS {
 		for _, proc := range computeProcesses {
 			pidsToKill = append(pidsToKill, proc.Pid)
-			log.Printf("CRITICAL: Found compute process PID %d on GPU %d", proc.Pid, deviceIdx)
+			dedupedLog.logf("CRITICAL: Found compute process PID %d on GPU %d", proc.Pid, deviceIdx)
 		}
 	} else if ret != nvml.ERROR_NOT_SUPPORTED {
-		log.Printf("ERROR: Unable to get compute processes for GPU %d: %v", deviceIdx, nvml.ErrorString(ret))
+		dedupedLog.logf("ERROR: Unable to get compute processes for GPU %d: %v", deviceIdx, nvml.ErrorString(ret))
 	}
 
 	graphicsProcesses, ret := nvml.DeviceGetGraphicsRunningProcesses(device)
@@ -490,19 +546,19 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 			}
 			if !alreadyAdded {
 				pidsToKill = append(pidsToKill, proc.Pid)
-				log.Printf("CRITICAL: Found graphics process PID %d on GPU %d", proc.Pid, deviceIdx)
+				dedupedLog.logf("CRITICAL: Found graphics process PID %d on GPU %d", proc.Pid, deviceIdx)
 			}
 		}
 	} else if ret != nvml.ERROR_NOT_SUPPORTED {
-		log.Printf("ERROR: Unable to get graphics processes for GPU %d: %v", deviceIdx, nvml.ErrorString(ret))
+		dedupedLog.logf("ERROR: Unable to get graphics processes for GPU %d: %v", deviceIdx, nvml.ErrorString(ret))
 	}
 
 	if len(pidsToKill) == 0 {
-		log.Printf("INFO: No processes found on GPU %d to terminate", deviceIdx)
+		dedupedLog.logf("INFO: No processes found on GPU %d to terminate", deviceIdx)
 		return
 	}
 
-	log.Printf("CRITICAL: Terminating %d process(es) on GPU %d", len(pidsToKill), deviceIdx)
+	dedupedLog.logf("CRITICAL: Terminating %d process(es) on GPU %d", len(pidsToKill), deviceIdx)
 
 	now := time.Now()
 	for _, pid := range pidsToKill {
@@ -510,10 +566,10 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 		if !tracked {
 			killAttempts[pid] = now
 			if err := syscall.Kill(int(pid), syscall.SIGTERM); err != nil {
-				log.Printf("ERROR: Failed to send SIGTERM to PID %d: %v", pid, err)
+				dedupedLog.logf("ERROR: Failed to send SIGTERM to PID %d: %v", pid, err)
 				continue
 			}
-			log.Printf("CRITICAL: Sent SIGTERM to PID %d", pid)
+			dedupedLog.logf("CRITICAL: Sent SIGTERM to PID %d", pid)
 			continue
 		}
 
@@ -528,10 +584,10 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 				delete(killAttempts, pid)
 				continue
 			}
-			log.Printf("ERROR: Failed to escalate PID %d to SIGKILL: %v", pid, err)
+			dedupedLog.logf("ERROR: Failed to escalate PID %d to SIGKILL: %v", pid, err)
 			continue
 		}
-		log.Printf("CRITICAL: Sent SIGKILL to PID %d", pid)
+		dedupedLog.logf("CRITICAL: Sent SIGKILL to PID %d", pid)
 		delete(killAttempts, pid)
 	}
 }
@@ -580,21 +636,26 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 
 		device, ret := nvml.DeviceGetHandleByIndex(i)
 		if ret != nvml.SUCCESS {
-			log.Printf("ERROR: Unable to get handle for device %d during update: %v. Skipping cycle for this device.", i, nvml.ErrorString(ret))
+			dedupedLog.logf("ERROR: Unable to get handle for device %d during update: %v. Skipping cycle for this device.", i, nvml.ErrorString(ret))
 			continue
 		}
 
 		temp, ret := nvml.DeviceGetTemperature(device, nvml.TEMPERATURE_GPU)
 		if ret != nvml.SUCCESS {
-			log.Printf("ERROR: Unable to get temperature for device %d: %v. Skipping cycle for this device.", i, nvml.ErrorString(ret))
+			dedupedLog.logf("ERROR: Unable to get temperature for device %d: %v. Skipping cycle for this device.", i, nvml.ErrorString(ret))
 			continue
 		}
 		tempInt := int(temp)
 
 		if tempInt >= config.CriticalTemp {
-			handleCriticalTemperature(device, i, fanCounts[i], tempInt, prevFanSpeeds[i])
+			if !criticalActive[i] {
+				criticalActive[i] = true
+				log.Printf("CRITICAL: GPU %d temperature %d°C exceeds critical threshold! Activating emergency cooling.", i, tempInt)
+			}
+			handleCriticalTemperature(device, i, fanCounts[i], prevFanSpeeds[i])
 			continue
 		}
+		criticalActive[i] = false
 
 		for fanIdx := 0; fanIdx < fanCounts[i]; fanIdx++ {
 			newFanSpeed := getFanSpeedForTemperature(tempInt, prevFanSpeeds[i][fanIdx], config.TemperatureRanges)
@@ -603,16 +664,16 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 			if forceUpdate || newFanSpeed != prevFanSpeeds[i][fanIdx] {
 				ret = nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_MANUAL)
 				if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
-					log.Printf("ERROR: Unable to set manual fan control policy for GPU %d Fan %d: %v", i, fanIdx, nvml.ErrorString(ret))
+					dedupedLog.logf("ERROR: Unable to set manual fan control policy for GPU %d Fan %d: %v", i, fanIdx, nvml.ErrorString(ret))
 					continue
 				} else if ret == nvml.ERROR_NOT_SUPPORTED {
-					log.Printf("WARN: Manual fan control policy not supported for GPU %d Fan %d. Cannot set speed.", i, fanIdx)
+					dedupedLog.logf("WARN: Manual fan control policy not supported for GPU %d Fan %d. Cannot set speed.", i, fanIdx)
 					continue
 				}
 
 				ret = nvml.DeviceSetFanSpeed_v2(device, fanIdx, newFanSpeed)
 				if ret != nvml.SUCCESS {
-					log.Printf("ERROR: Unable to set fan speed for GPU %d Fan %d to %d%%: %v", i, fanIdx, newFanSpeed, nvml.ErrorString(ret))
+					dedupedLog.logf("ERROR: Unable to set fan speed for GPU %d Fan %d to %d%%: %v", i, fanIdx, newFanSpeed, nvml.ErrorString(ret))
 					continue
 				}
 
@@ -665,6 +726,8 @@ func run() int {
 	}
 
 	config = reconcileCriticalTemp(config, count)
+
+	criticalActive = make([]bool, count)
 
 	applyPowerLimit(config, count)
 

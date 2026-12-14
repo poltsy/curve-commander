@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -422,10 +425,6 @@ func createTempConfig(t *testing.T, content string) string {
 }
 
 func TestLoadConfiguration_ValidConfig(t *testing.T) {
-	oldOutput := os.Stdout
-	os.Stdout = nil
-	defer func() { os.Stdout = oldOutput }()
-
 	content := `{
 		"time_to_update": 10,
 		"temperature_ranges": [
@@ -1107,6 +1106,59 @@ func TestLoadConfiguration_MinHoldTimeSet(t *testing.T) {
 	}
 	if config.MinHoldTime != 120 {
 		t.Errorf("MinHoldTime = %d, want 120", config.MinHoldTime)
+	}
+}
+
+func captureLogOutput(t *testing.T, fn func()) string {
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+	fn()
+	return buf.String()
+}
+
+func TestLogDeduper_Logf(t *testing.T) {
+	d := newLogDeduper()
+
+	out := captureLogOutput(t, func() {
+		d.logf("error on GPU %d: %s", 0, "boom")
+		d.logf("error on GPU %d: %s", 0, "boom") // exact duplicate: suppressed
+		d.logf("error on GPU %d: %s", 0, "boom") // still suppressed
+		d.logf("error on GPU %d: %s", 1, "boom") // different device: logged
+		d.logf("error on GPU %d: %s", 0, "bang") // different message: logged
+	})
+
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("logf: got %d lines, want 3:\n%s", len(lines), out)
+	}
+}
+
+func TestLogDeduper_CapClearsTable(t *testing.T) {
+	d := newLogDeduper()
+
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+
+	// Fill the table to its cap.
+	for i := 0; i < maxDedupEntries; i++ {
+		d.logf("msg %d", i)
+	}
+	// The clear fires only when a *new* key arrives at the cap: the seen-key
+	// check runs first, so re-logging old keys can never trigger it.
+	d.logf("msg %d", maxDedupEntries) // new key at cap -> clears the table
+	d.logf("msg 0")                   // logged again because the table was cleared
+	d.logf("msg 0")                   // suppressed again (now seen post-clear)
+
+	log.SetOutput(old)
+
+	// 'msg 0' must appear exactly twice: once during the initial fill, and
+	// once after the cap cleared the table. A vacuous Contains() check would
+	// also pass if the clear never happened, so count occurrences instead.
+	if got := strings.Count(buf.String(), "msg 0\n"); got != 2 {
+		t.Errorf("'msg 0' logged %d times, want exactly 2 (initial fill + after cap clear)", got)
 	}
 }
 
