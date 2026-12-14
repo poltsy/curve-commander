@@ -44,6 +44,9 @@ func getFanSpeedForTemperature(temp, prevSpeed int, ranges []TemperatureRange) i
 		return prevSpeed
 	}
 
+	// Infer the currently active range from the previously applied fan speed.
+	// If several ranges share that speed, prefer the hottest one whose min is
+	// below temp (last match wins); otherwise fall back to the first match.
 	currentRangeIdx := -1
 	for i, r := range ranges {
 		if prevSpeed == r.FanSpeed {
@@ -55,9 +58,14 @@ func getFanSpeedForTemperature(temp, prevSpeed int, ranges []TemperatureRange) i
 		}
 	}
 
+	// Ranges are treated as half-open intervals [min, max): a temperature
+	// belongs to the range whose [MinTemperature, MaxTemperature) interval
+	// contains it. The last range is [MinTemperature, +inf) so temperatures
+	// above its max still map to it.
 	targetRangeIdx := -1
 	for i, r := range ranges {
-		if temp > r.MinTemperature && temp <= r.MaxTemperature {
+		isLast := i == len(ranges)-1
+		if temp >= r.MinTemperature && (isLast || temp < r.MaxTemperature) {
 			targetRangeIdx = i
 			break
 		}

@@ -17,19 +17,50 @@ sudo mv nvidia-fan-control /usr/local/bin/
 ```
 
 ## Configuration
-edit the file `config.json` with the following structure
+edit the file `config.json` with the following structure:
 ```
 {
     "time_to_update": 5,
     "temperature_ranges": [
-      { "min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis": 3 },
-      { "min_temperature": 40, "max_temperature": 60, "fan_speed": 40, "hysteresis": 3 },
-      { "min_temperature": 60, "max_temperature": 80, "fan_speed": 70, "hysteresis": 3 },
-      { "min_temperature": 80, "max_temperature": 100, "fan_speed": 100, "hysteresis": 3 },
-      { "min_temperature": 100, "max_temperature": 200, "fan_speed": 100, "hysteresis": 0 }
+      { "min_temperature": 0,   "max_temperature": 40, "fan_speed": 30, "hysteresis": 3 },
+      { "min_temperature": 40,  "max_temperature": 60, "fan_speed": 40, "hysteresis": 3 },
+      { "min_temperature": 60,  "max_temperature": 80, "fan_speed": 70, "hysteresis": 3 },
+      { "min_temperature": 80,  "max_temperature": 100,"fan_speed": 100,"hysteresis": 3 }
+    ],
+    "critical_temp": 95,
+    "power_limits": [
+      { "gpu_index": 0, "limit_w": 250 },
+      { "gpu_index": 1, "limit_w": 300 }
     ]
-  }
+}
 ```
+
+### Fields
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `time_to_update` | int | Yes (default: 5) | Seconds between temperature checks. Must be > 0. |
+| `temperature_ranges` | array of objects | Yes | Contiguous, non-overlapping ranges that map GPU temp to fan speed %. Each range must start where the previous one ends (`min_temperature == prev.max_temperature`). |
+| `critical_temp` | int | No (default: 88) | Temperature at which emergency cooling kicks in and fans go to 100 % and running processes are killed. Must be > 0. When the driver exposes hardware thermal thresholds via NVML, `critical_temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold. Set this explicitly for your card. |
+| `power_limits` | array of objects | No | Per-GPU power limit overrides. Each entry specifies a GPU index and the desired maximum power draw in **watts**. Values outside the device's supported range are clamped automatically. Omit or leave empty to skip power management entirely. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts. |
+
+### Temperature Range Object
+| Field | Type | Description |
+|-------|------|-------------|
+| `min_temperature` | int | Lower bound (inclusive). Must equal previous range's max, except for the first entry. |
+| `max_temperature` | int | Upper bound (exclusive). Ranges are half-open `[min, max)`. For the last range the upper bound is unbounded: any temperature ≥ its `min_temperature` maps to it. |
+| `fan_speed` | int | Fan speed percentage: 0–100. |
+| `hysteresis` | int | Deadband in °C to prevent fan oscillation when temperature hovers at a boundary. |
+
+### Power Limit Object
+| Field | Type | Description |
+|-------|------|-------------|
+| `gpu_index` | int | GPU device index (0-based, as reported by NVML). Must be ≥ 0 and < total GPUs detected. |
+| `limit_w` | int | Maximum power draw in **watts** (e.g., 250 = 250 W). Must be > 0. Automatically clamped to the GPU's supported min/max range.
+
+> **Tip:** Find supported power ranges for your GPU(s) with `nvidia-smi -q -d POWER` or by checking each card in nvidia-settings.
+
+### Passively cooled / fanless GPUs
+If no GPU on the system exposes controllable fans (e.g. passively cooled cards), the tool degrades to **power-limit-only mode**: configured power limits are applied once (persisting in the driver exactly as they do in fan-control mode), then the process exits successfully with status 0. The shipped systemd unit uses `Restart=on-failure`, so a clean exit is *not* restarted so there is no restart loop. If you write your own unit with `Restart=always`, systemd will keep restarting a fanless system forever; use `Restart=on-failure` instead.
 
 ## Service
 ```bash

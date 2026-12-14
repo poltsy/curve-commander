@@ -54,6 +54,8 @@ func TestGetFanSpeedForTemperature_BoundaryConditions(t *testing.T) {
 		{"Temp exactly 80 (boundary)", 80, 70, 70},
 		{"Temp exactly 100 (boundary)", 100, 100, 100},
 		{"Temp exactly 0 (lower boundary)", 0, 30, 30},
+		{"Temp exactly 0 with unmapped prevSpeed", 0, 99, 30},
+		{"Temp 40 with unmapped prevSpeed (min-inclusive)", 40, 99, 40},
 	}
 
 	for _, tt := range tests {
@@ -179,15 +181,19 @@ func TestGetFanSpeedForTemperature_UnknownPrevSpeed(t *testing.T) {
 func TestGetFanSpeedForTemperature_TempOutOfRange(t *testing.T) {
 	ranges := standardRanges()
 
+	// The last range is open above ([min, +inf)), so temps above its max
+	// still map to it. Temps below the first range's min match no range and
+	// hold prevSpeed.
 	tests := []struct {
 		name      string
 		temp      int
 		prevSpeed int
 		expected  int
 	}{
-		{"Temp below all ranges: -10C", -10, 40, 40},
-		{"Temp above all ranges: 150C", 150, 40, 40},
-		{"Temp way above: 250C", 250, 70, 70},
+		{"Temp below all ranges: -10C holds prevSpeed", -10, 40, 40},
+		{"Temp above all ranges: 150C maps to last range", 150, 40, 100},
+		{"Temp way above: 250C maps to last range", 250, 70, 100},
+		{"Temp above all ranges with unmapped prevSpeed", 150, 99, 100},
 	}
 
 	for _, tt := range tests {
@@ -238,7 +244,8 @@ func TestGetFanSpeedForTemperature_ZeroHysteresis(t *testing.T) {
 		expected  int
 	}{
 		{"Cross boundary up immediately", 51, 30, 70},
-		{"Cross boundary down immediately", 50, 70, 30},
+		{"At boundary 50 belongs to the range starting there", 50, 70, 70},
+		{"Cross boundary down immediately", 49, 70, 30},
 	}
 
 	for _, tt := range tests {
