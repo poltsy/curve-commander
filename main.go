@@ -38,6 +38,10 @@ type Config struct {
 	MinHoldTime       int                `json:"min_hold_time"`
 	TemperatureRanges []TemperatureRange `json:"temperature_ranges"`
 	CriticalTemp      int                `json:"critical_temp,omitempty"`
+	// ShutdownTemp is the lowest hardware shutdown threshold NVML reported
+	// (0 = unsupported), a temperature reading above it is rejected as a
+	// glitch. Set by reconcileCriticalTemp at startup.
+	ShutdownTemp int `json:"-"`
 	// KillProcesses opts into terminating GPU processes during emergency
 	// cooling. Off by default: killing processes can take down a desktop
 	// session, so it must be asked for explicitly.
@@ -301,6 +305,8 @@ func reconcileCriticalTemp(config Config, count int) Config {
 		}
 	}
 
+	config.ShutdownTemp = worstShutdown
+
 	if worstSlowdown == 0 && worstShutdown == 0 {
 		log.Printf("INFO: NVML reports no hardware thermal thresholds (common on GeForce cards); using critical_temp=%d°C from config.", config.CriticalTemp)
 		return config
@@ -315,6 +321,21 @@ func reconcileCriticalTemp(config Config, count int) Config {
 		log.Printf("WARN: critical_temp (%d°C) is at or above the hardware slowdown threshold (%d°C); the driver may begin thermal throttling before emergency cooling engages. Consider lowering critical_temp.", config.CriticalTemp, worstSlowdown)
 	}
 	return config
+}
+
+// fallbackMaxPlausibleTempC is the ceiling used when NVML reports no
+// hardware shutdown threshold: above this the system would have shut down or
+// crashed already, so any reading above it is a glitch.
+const fallbackMaxPlausibleTempC = 125
+
+// plausibleTemperature reports whether a temperature reading can be trusted,
+// along with the ceiling it was checked against.
+func plausibleTemperature(temp, shutdownThreshold int) (bool, int) {
+	ceiling := shutdownThreshold
+	if ceiling <= 0 {
+		ceiling = fallbackMaxPlausibleTempC
+	}
+	return temp <= ceiling, ceiling
 }
 
 const (
@@ -692,6 +713,11 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 			continue
 		}
 		tempInt := int(temp)
+
+		if plausible, ceiling := plausibleTemperature(tempInt, config.ShutdownTemp); !plausible {
+			dedupedLog.logf("WARN: GPU %d reported %d°C, above the plausible ceiling (%d°C); treated as a glitch and skipped for this cycle.", i, tempInt, ceiling)
+			continue
+		}
 
 		if tempInt >= config.CriticalTemp {
 			if !criticalActive[i] {

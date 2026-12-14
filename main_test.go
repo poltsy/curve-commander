@@ -1302,3 +1302,26 @@ func TestLoadConfiguration_MinHoldTimeNegative(t *testing.T) {
 		t.Errorf("MinHoldTime = %d, want 0 (clamped from negative)", config.MinHoldTime)
 	}
 }
+
+func TestPlausibleTemperature(t *testing.T) {
+	tests := []struct {
+		name            string
+		temp            int
+		shutdownTrigger int
+		want            bool
+	}{
+		{"below shutdown threshold", 90, 101, true},
+		{"equal to shutdown threshold", 101, 101, true},
+		{"above shutdown threshold is a glitch", 102, 101, false},
+		{"absurd reading is a glitch", 127, 101, false},
+		{"unsupported threshold: equal to fallback ceiling", 125, 0, true},
+		{"unsupported threshold: above fallback ceiling is a glitch", 126, 0, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got, _ := plausibleTemperature(tc.temp, tc.shutdownTrigger); got != tc.want {
+				t.Errorf("plausibleTemperature(%d, %d) = %v, want %v", tc.temp, tc.shutdownTrigger, got, tc.want)
+			}
+		})
+	}
+}
