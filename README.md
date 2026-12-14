@@ -117,6 +117,7 @@ Stops and removes the service, the unit, and the binary.
 | `time_to_update` | int | No (default: 5) | Seconds between temperature checks. Values ≤ 0 are warned about and replaced with the default. |
 | `min_hold_time` | int | No (default: 0 = disabled) | Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, so a workload whose temperature keeps swinging holds the higher speed instead of ramping up and down (the acoustically less annoying option). Negative values are warned about and clamped to 0 (hold disabled). Complements `hysteresis` (temperature-domain damping) with time-domain damping. |
 | `temperature_ranges` | array of objects | Yes | Ordered ranges that map GPU temp to fan speed %. Each `max_temperature` must be greater than the previous range's. Lower bounds are derived, not configured: the first range covers everything below the second range's max, and each later range starts where the previous one ends. |
+| `floor_temperature` | int | No (default: 0) | Lowest temperature the daemon manages. Below it, fan control is left to the driver/firmware (AUTO policy) and the daemon only watches the temperature; at or above it, normal range logic applies identically in step, ramp and curve mode. Setting it above the first range's `max_temperature` is clamped (with a warning) to that max, which consumes the first range entirely. Negative values clamp to 0. At the default 0 the feature is inert: NVML cannot report sub-zero temperatures. If it ends up at or above `critical_temp`, the control band is empty: the daemon applies configured power limits, then exits cleanly unless `kill_processes` is enabled, in which case it keeps running to terminate GPU processes at `critical_temp`. |
 | `ramp` | bool | No (false) | Ramped control: fan speed interpolates in a straight lines between the ranges' lower-bound anchors. Speed is a function of temperature => `hysteresis` unused. Mutually exclusive with `curve`. |
 | `curve` | bool | No (false) | True curve: each segment is eased with a smoothstep S-curve, slower near each anchor, fastest mid-segment. Speed is a function of temperature => `hysteresis` unused. Mutually exclusive with `ramp`. |
 | `critical_temp` | int | No (default: 88) | Temperature at which emergency cooling kicks in and fans go to 100 % (and running processes are terminated if `kill_processes` is enabled). Values ≤ 0 fall back to the default. When the driver exposes hardware thermal thresholds via NVML, `critical_temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold. Set this explicitly for your card. |
@@ -151,6 +152,7 @@ Older config files may still carry a `min_temperature` key; it is silently ignor
     "min_hold_time": 0,
     "ramp": false,
     "curve": false,
+    "floor_temperature": 0,
     "temperature_ranges": [
       { "max_temperature": 40, "fan_speed": 30, "hysteresis": 3 },
       { "max_temperature": 60, "fan_speed": 40, "hysteresis": 3 },
@@ -166,8 +168,9 @@ Older config files may still carry a `min_temperature` key; it is silently ignor
 }
 ```
 > **Note (ramp/curve modes):** each `fan_speed` is an anchor at the lower bound, and the speed interpolates between, so the configured value is only commanded exactly at the boundary temperature. The first range's speed is only seen at or below its lower bound (0 °C by default), so at idle you'll read interpolated values above it.
-
+>
 > Consecutive ranges with the **same** `fan_speed` can be used to produce a constant plateau spanning both (e.g. `{max: 40, speed: 50}` + `{max: 47, speed: 50}` holds 50 % up to 47 °C).
+
 
 ### Passively cooled / fanless GPUs
 If no GPU on the system exposes controllable fans (e.g. passively cooled cards), the tool degrades to **power-limit-only mode**: configured power limits are applied once (persisting in the driver exactly as they do in fan-control mode), then the process exits successfully with status 0. The shipped systemd unit uses `Restart=on-failure`, so a clean exit is *not* restarted so there is no restart loop. If you write your own unit with `Restart=always`, systemd will keep restarting a fanless system forever; use `Restart=on-failure` instead.

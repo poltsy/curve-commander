@@ -18,11 +18,12 @@ import (
 
 const (
 	CriticalFanSpeed = 100
-	// firstRangeFloorC is the implicit lower bound of the first temperature
-	// range. NVML cannot report sub-zero temperatures (reads below 0 °C fail
-	// with NVML_ERROR_UNKNOWN instead), so 0 °C is as low as a reading can
-	// ever go and the first range effectively means "everything colder than
-	// the second range's max_temperature".
+	// firstRangeFloorC is the default floor_temperature: the implicit lower
+	// bound of the first temperature range. NVML cannot report sub-zero
+	// temperatures (reads below 0 °C fail with NVML_ERROR_UNKNOWN instead),
+	// so 0 °C is as low as a reading can ever go and, at the default floor,
+	// the first range effectively means "everything colder than the second
+	// range's max_temperature".
 	firstRangeFloorC = 0
 	// defaultCriticalTemp is used when critical_temp is unset. reconcileCriticalTemp
 	// adjusts this value at startup when the hardware reports thresholds.
@@ -50,12 +51,19 @@ type Config struct {
 	PowerLimits   []PowerLimitConfig `json:"power_limits,omitempty"`
 	Ramp          bool               `json:"ramp"`
 	Curve         bool               `json:"curve"`
+	// FloorTemperature is the lowest temperature the daemon manages. Below
+	// it, fan policy is left at driver/firmware control (AUTO) and the
+	// daemon only watches the temperature; at or above it, normal range
+	// logic (step or curve) takes over. Defaults to 0, which disables the
+	// feature: NVML cannot report sub-zero temperatures, so nothing would
+	// ever fall below a 0 °C floor.
+	FloorTemperature int `json:"floor_temperature"`
 }
 
 type TemperatureRange struct {
 	// MinTemperature is derived during validation, never read from JSON:
-	// ranges are contiguous by construction (the first starts at absolute
-	// zero, each later one where the previous ends), so configs only need
+	// ranges are contiguous by construction (the first starts at
+	// floor_temperature, each later one where the previous ends), so configs only need
 	// max_temperature. Older configs may still carry min_temperature;
 	// encoding/json ignores it.
 	MinTemperature int `json:"-"`
@@ -272,11 +280,24 @@ func loadConfiguration(configPath string) (Config, error) {
 		return config, fmt.Errorf("temperature_ranges must not be empty")
 	}
 
-	// Range bounds are derived, as each range starts where the previous one ends
-	floor := firstRangeFloorC
+	if config.FloorTemperature < 0 {
+		log.Printf("WARN: floor_temperature (%d) is negative, clamping to %d.", config.FloorTemperature, firstRangeFloorC)
+		config.FloorTemperature = firstRangeFloorC
+	}
+	if config.FloorTemperature > config.TemperatureRanges[0].MaxTemperature {
+		log.Printf("WARN: floor_temperature (%d) exceeds the first range's max_temperature (%d); clamping to %d: the first range is then left entirely to driver/firmware control.", config.FloorTemperature, config.TemperatureRanges[0].MaxTemperature, config.TemperatureRanges[0].MaxTemperature)
+		config.FloorTemperature = config.TemperatureRanges[0].MaxTemperature
+	}
+
+	// Range bounds are derived, not configured: each range starts where the
+	// previous one ends and the first starts at floor_temperature, so configs
+	// only need max_temperature; any min_temperature in a file is ignored.
+	floor := config.FloorTemperature
 	for i := range config.TemperatureRanges {
 		r := &config.TemperatureRanges[i]
-		if r.MaxTemperature <= floor {
+		// A floor equal to the first range's max_temperature is allowed and
+		// simply consumes that (now empty) first range.
+		if r.MaxTemperature <= floor && !(i == 0 && r.MaxTemperature == floor) {
 			return config, fmt.Errorf("range %d: max_temperature (%d) must be greater than %d", i, r.MaxTemperature, floor)
 		}
 		if r.FanSpeed < 0 || r.FanSpeed > 100 {
@@ -298,6 +319,15 @@ func loadConfiguration(configPath string) (Config, error) {
 	if config.CriticalTemp <= 0 {
 		config.CriticalTemp = defaultCriticalTemp
 		log.Printf("INFO: critical_temp not set, defaulting to %d°C.", config.CriticalTemp)
+	}
+
+	// Degenerate-but-valid configurations are warned about, not rejected: the
+	// daemon still runs, it just can never reach the later ranges.
+	if config.CriticalTemp <= config.TemperatureRanges[0].MaxTemperature {
+		log.Printf("WARN: critical_temp (%d°C) is at or below the first range's max_temperature (%d°C): any temperature hot enough for a later range is critical first, so fans run at the first range's speed below critical_temp and 100%% at or above it: later ranges are unreachable.", config.CriticalTemp, config.TemperatureRanges[0].MaxTemperature)
+	}
+	if config.FloorTemperature >= config.CriticalTemp {
+		log.Printf("WARN: floor_temperature (%d°C) is at or above critical_temp (%d°C): the daemon never commands a configured speed: firmware control below the floor, emergency 100%% at or above critical_temp.", config.FloorTemperature, config.CriticalTemp)
 	}
 
 	for i, pl := range config.PowerLimits {
@@ -742,7 +772,7 @@ func (t *speedHoldTracker) resolve(deviceIdx, fanIdx, prevSpeed, proposed int, n
 // so the cleanup path must wait for the in-flight cycle to finish.
 var nvmlMu sync.Mutex
 
-func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][]int, hold *speedHoldTracker, forceUpdate bool) {
+func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][]int, hold *speedHoldTracker, floorAuto []bool, forceUpdate bool) {
 	nvmlMu.Lock()
 	defer nvmlMu.Unlock()
 
@@ -767,6 +797,31 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 		if plausible, ceiling := plausibleTemperature(tempInt, config.ShutdownTemp); !plausible {
 			dedupedLog.logf("WARN: GPU %d reported %d°C, above the plausible ceiling (%d°C); treated as a glitch and skipped for this cycle.", i, tempInt, ceiling)
 			continue
+		}
+
+		if tempInt < config.FloorTemperature {
+			// Below the configured floor the driver/firmware owns the fans;
+			// the daemon only watches. The AUTO policy is commanded on the
+			// transition only, not every cycle.
+			if !floorAuto[i] {
+				floorAuto[i] = true
+				dedupedLog.logf("INFO: GPU %d at %d°C is below floor_temperature (%d°C): leaving fan(s) to driver/firmware control.", i, tempInt, config.FloorTemperature)
+				for fanIdx := 0; fanIdx < fanCounts[i]; fanIdx++ {
+					ret = nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_TEMPERATURE_CONTINOUS_SW)
+					if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
+						dedupedLog.logf("ERROR: Unable to set auto fan control policy for GPU %d Fan %d: %v", i, fanIdx, nvml.ErrorString(ret))
+					}
+				}
+			}
+			continue
+		}
+		if floorAuto[i] {
+			// Back at or above the floor: resume manual control immediately, so
+			// the first in-range speed is commanded even if it equals the stale
+			// last manual speed.
+			floorAuto[i] = false
+			forceUpdate = true
+			dedupedLog.logf("INFO: GPU %d back at or above floor_temperature (%d°C): resuming manual fan control.", i, config.FloorTemperature)
 		}
 
 		if tempInt >= config.CriticalTemp {
@@ -817,7 +872,8 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 func runMonitoringLoop(config Config, count int, fanCounts []int, prevFanSpeeds [][]int, hold *speedHoldTracker, stopChan <-chan struct{}) {
 	log.Println("INFO: Starting monitoring loop...")
 
-	processDevices(config, count, fanCounts, prevFanSpeeds, hold, true)
+	floorAuto := make([]bool, count)
+	processDevices(config, count, fanCounts, prevFanSpeeds, hold, floorAuto, true)
 
 	ticker := time.NewTicker(time.Duration(config.TimeToUpdate) * time.Second)
 	defer ticker.Stop()
@@ -828,7 +884,7 @@ func runMonitoringLoop(config Config, count int, fanCounts []int, prevFanSpeeds 
 			log.Println("INFO: Received shutdown signal, stopping monitoring loop...")
 			return
 		case <-ticker.C:
-			processDevices(config, count, fanCounts, prevFanSpeeds, hold, false)
+			processDevices(config, count, fanCounts, prevFanSpeeds, hold, floorAuto, false)
 		}
 	}
 }
@@ -989,6 +1045,19 @@ func run() int {
 
 	if !hasControllableFans {
 		log.Println("INFO: No devices with controllable fans found; running in power-limit-only mode. Exiting cleanly.")
+		return 0
+	}
+
+	if config.FloorTemperature >= config.CriticalTemp && !config.KillProcesses {
+		// The configured control band [floor_temperature, critical_temp) is
+		// empty: firmware owns every temperature below the floor and the
+		// critical path owns everything at or above it, so no configured fan
+		// speed can ever be commanded. Same clean exit as the
+		// no-controllable-fans case: power limits were already applied above
+		// and persist; status 0 means Restart=on-failure won't loop. With
+		// kill_processes enabled the daemon still has a job terminating GPU
+		// processes at critical_temp, so it keeps running.
+		log.Println("INFO: floor_temperature is at or above critical_temp; no configured fan speed can ever be commanded. Exiting cleanly.")
 		return 0
 	}
 

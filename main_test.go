@@ -1429,6 +1429,108 @@ func TestCurveSpeedForTemperature_EmptyRanges(t *testing.T) {
 	}
 }
 
+func TestLoadConfiguration_FloorTemperature(t *testing.T) {
+	rangesJSON := `"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis": 3},
+			{"min_temperature": 0, "max_temperature": 60, "fan_speed": 40, "hysteresis": 3}
+		]`
+
+	t.Run("defaults to 0", func(t *testing.T) {
+		config, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, "+rangesJSON+"}"))
+		if err != nil {
+			t.Fatalf("loadConfiguration failed: %v", err)
+		}
+		if config.FloorTemperature != 0 {
+			t.Errorf("FloorTemperature = %d, want 0", config.FloorTemperature)
+		}
+		if config.TemperatureRanges[0].MinTemperature != 0 {
+			t.Errorf("range 0 MinTemperature = %d, want 0", config.TemperatureRanges[0].MinTemperature)
+		}
+	})
+
+	t.Run("valid floor becomes the first range's lower bound", func(t *testing.T) {
+		config, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"floor_temperature\": 30, "+rangesJSON+"}"))
+		if err != nil {
+			t.Fatalf("loadConfiguration failed: %v", err)
+		}
+		if config.FloorTemperature != 30 {
+			t.Errorf("FloorTemperature = %d, want 30", config.FloorTemperature)
+		}
+		if config.TemperatureRanges[0].MinTemperature != 30 {
+			t.Errorf("range 0 MinTemperature = %d, want 30", config.TemperatureRanges[0].MinTemperature)
+		}
+		if config.TemperatureRanges[1].MinTemperature != 40 {
+			t.Errorf("range 1 MinTemperature = %d, want 40", config.TemperatureRanges[1].MinTemperature)
+		}
+	})
+
+	t.Run("negative floor clamps to 0", func(t *testing.T) {
+		config, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"floor_temperature\": -10, "+rangesJSON+"}"))
+		if err != nil {
+			t.Fatalf("loadConfiguration failed: %v", err)
+		}
+		if config.FloorTemperature != 0 {
+			t.Errorf("FloorTemperature = %d, want 0 (clamped from negative)", config.FloorTemperature)
+		}
+	})
+
+	t.Run("floor above the first range's max clamps to it and consumes the first range", func(t *testing.T) {
+		config, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"floor_temperature\": 200, "+rangesJSON+"}"))
+		if err != nil {
+			t.Fatalf("loadConfiguration failed: %v", err)
+		}
+		if config.FloorTemperature != 40 {
+			t.Errorf("FloorTemperature = %d, want 40 (clamped to first range's max)", config.FloorTemperature)
+		}
+		// The first range is now empty: Min == Max == 40.
+		if config.TemperatureRanges[0].MinTemperature != 40 {
+			t.Errorf("range 0 MinTemperature = %d, want 40 (eaten first range)", config.TemperatureRanges[0].MinTemperature)
+		}
+	})
+}
+
+func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
+	rangesJSON := `"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis": 3},
+			{"min_temperature": 0, "max_temperature": 60, "fan_speed": 40, "hysteresis": 3}
+		]`
+
+	t.Run("healthy config logs no warnings", func(t *testing.T) {
+		out := captureLogOutput(t, func() {
+			if _, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"critical_temp\": 88, "+rangesJSON+"}")); err != nil {
+				t.Fatalf("loadConfiguration failed: %v", err)
+			}
+		})
+		if strings.Contains(out, "WARN") {
+			t.Errorf("healthy config logged warnings: %s", out)
+		}
+	})
+
+	t.Run("critical at or below the first range's max warns that later ranges are unreachable", func(t *testing.T) {
+		out := captureLogOutput(t, func() {
+			if _, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"critical_temp\": 30, "+rangesJSON+"}")); err != nil {
+				t.Fatalf("loadConfiguration failed: %v", err)
+			}
+		})
+		if !strings.Contains(out, "later ranges are unreachable") {
+			t.Errorf("expected unreachable-ranges warning, got: %s", out)
+		}
+	})
+
+	t.Run("floor at or above critical warns that no configured speed is ever commanded", func(t *testing.T) {
+		// floor 50 stays as configured (below the first range's max 60);
+		// critical 30 sits below the floor, so nothing is ever manually commanded.
+		out := captureLogOutput(t, func() {
+			if _, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"critical_temp\": 30, \"floor_temperature\": 50, "+rangesJSON+"}")); err != nil {
+				t.Fatalf("loadConfiguration failed: %v", err)
+			}
+		})
+		if !strings.Contains(out, "never commands a configured speed") {
+			t.Errorf("expected floor-vs-critical warning, got: %s", out)
+		}
+	})
+}
+
 func TestLoadConfiguration_CurveField(t *testing.T) {
 	content := `{
 		"time_to_update": 5,
