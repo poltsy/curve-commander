@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -260,14 +262,20 @@ func initializeNVML() (cleanupFunc func(), err error) {
 		return nil, fmt.Errorf("unable to initialize NVML: %v", nvml.ErrorString(ret))
 	}
 
+	// Idempotent: the forced-exit path in run() may call cleanup concurrently
+	// with the deferred cleanup on the main path; NVML must only be shut down
+	// once.
+	var once sync.Once
 	cleanupFunc = func() {
-		log.Println("INFO: Shutting down NVML...")
-		ret := nvml.Shutdown()
-		if ret != nvml.SUCCESS {
-			log.Printf("ERROR: Unable to shutdown NVML cleanly: %v", nvml.ErrorString(ret))
-		} else {
-			log.Println("INFO: NVML Shutdown complete.")
-		}
+		once.Do(func() {
+			log.Println("INFO: Shutting down NVML...")
+			ret := nvml.Shutdown()
+			if ret != nvml.SUCCESS {
+				log.Printf("ERROR: Unable to shutdown NVML cleanly: %v", nvml.ErrorString(ret))
+			} else {
+				log.Println("INFO: NVML Shutdown complete.")
+			}
+		})
 	}
 
 	log.Println("INFO: NVML initialized successfully.")
@@ -423,6 +431,18 @@ func resetFansToAuto(count int, fanCounts []int) {
 	log.Println("INFO: Fan reset complete.")
 }
 
+// killEscalationGrace is how long a process gets to exit on its own after
+// receiving SIGTERM during emergency cooling before we escalate to SIGKILL.
+const killEscalationGrace = 10 * time.Second
+
+// killAttempts records when each PID was first SIGTERM'd during emergency
+// cooling. killGPUProcesses runs on every monitoring cycle while a GPU stays
+// at or above critical_temp; this map ensures each process is signalled at
+// most twice (SIGTERM, then SIGKILL once the grace period elapses) instead of
+// being re-signalled every cycle. Only accessed from the monitoring loop's
+// goroutine (processDevices -> handleCriticalTemperature -> killGPUProcesses).
+var killAttempts = make(map[uint32]time.Time)
+
 func handleCriticalTemperature(device nvml.Device, deviceIdx int, fanCount int, temp int, prevFanSpeeds []int) {
 	log.Printf("CRITICAL: GPU %d temperature %d°C exceeds critical threshold! Activating emergency cooling.", deviceIdx, temp)
 
@@ -484,19 +504,35 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 
 	log.Printf("CRITICAL: Terminating %d process(es) on GPU %d", len(pidsToKill), deviceIdx)
 
+	now := time.Now()
 	for _, pid := range pidsToKill {
-		err := syscall.Kill(int(pid), syscall.SIGTERM)
-		if err != nil {
-			log.Printf("ERROR: Failed to send SIGTERM to PID %d: %v", pid, err)
-			err = syscall.Kill(int(pid), syscall.SIGKILL)
-			if err != nil {
-				log.Printf("ERROR: Failed to send SIGKILL to PID %d: %v", pid, err)
-			} else {
-				log.Printf("CRITICAL: Sent SIGKILL to PID %d", pid)
+		firstSeen, tracked := killAttempts[pid]
+		if !tracked {
+			killAttempts[pid] = now
+			if err := syscall.Kill(int(pid), syscall.SIGTERM); err != nil {
+				log.Printf("ERROR: Failed to send SIGTERM to PID %d: %v", pid, err)
+				continue
 			}
-		} else {
 			log.Printf("CRITICAL: Sent SIGTERM to PID %d", pid)
+			continue
 		}
+
+		if now.Sub(firstSeen) < killEscalationGrace {
+			// Still within the grace period; don't re-signal every cycle.
+			continue
+		}
+
+		if err := syscall.Kill(int(pid), syscall.SIGKILL); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				// Process is already gone; stop tracking it.
+				delete(killAttempts, pid)
+				continue
+			}
+			log.Printf("ERROR: Failed to escalate PID %d to SIGKILL: %v", pid, err)
+			continue
+		}
+		log.Printf("CRITICAL: Sent SIGKILL to PID %d", pid)
+		delete(killAttempts, pid)
 	}
 }
 
@@ -527,7 +563,16 @@ func (t *speedHoldTracker) resolve(deviceIdx, fanIdx, prevSpeed, proposed int, n
 	return proposed
 }
 
+// nvmlMu serializes NVML access between the monitoring loop and the
+// forced-exit cleanup path in run(). Individual NVML device calls are
+// thread-safe, but nvml.Shutdown() concurrent with any other NVML call is not,
+// so the cleanup path must wait for the in-flight cycle to finish.
+var nvmlMu sync.Mutex
+
 func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][]int, hold *speedHoldTracker, forceUpdate bool) {
+	nvmlMu.Lock()
+	defer nvmlMu.Unlock()
+
 	for i := 0; i < count; i++ {
 		if fanCounts[i] == 0 {
 			continue
@@ -651,7 +696,15 @@ func run() int {
 		close(stopChan)
 
 		sig = <-sigChan
-		log.Printf("INFO: Received second signal %v, forcing exit.", sig)
+		log.Printf("WARN: Received second signal %v during shutdown; attempting best-effort cleanup, then forcing exit.", sig)
+		// Best effort: restore fans to automatic control so the GPUs aren't left
+		// in MANUAL policy at the last commanded speed. Wait for any in-flight
+		// monitoring cycle to finish first, so no NVML call can race with
+		// nvml.Shutdown(). If the driver is wedged mid-call the lock is never
+		// released and we hang here, SIGKILL (kill -9) remains the only hard escape.
+		nvmlMu.Lock()
+		resetFansToAuto(count, fanCounts)
+		nvmlCleanup()
 		os.Exit(1)
 	}()
 
