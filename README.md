@@ -10,6 +10,7 @@ A lightweight Linux utility for monitoring GPU temperatures and dynamically cont
 - [Configuration](#configuration)
   - [Temperature Range Object](#temperature-range-object)
   - [Power Limit Object](#power-limit-object)
+  - [Listing GPUs (`--list-gpus`)](#listing-gpus---list-gpus)
   - [Passively cooled / fanless GPUs](#passively-cooled--fanless-gpus)
 
 ## Requirements
@@ -158,7 +159,7 @@ Edit `config.json` with the following structure:
 | `gpu_index` | int | GPU device index (0-based, as reported by NVML). Must be ≥ 0 and < total GPUs detected. |
 | `limit_w` | int | Maximum power draw in **watts** (e.g., 250 = 250 W). Must be > 0. Automatically clamped to the GPU's supported min/max range. |
 
-> **Tip:** Find supported power ranges for your GPU(s) with `nvidia-smi -q -d POWER` or by checking each card in nvidia-settings.
+> **Tip:** Find your GPU(s) with `nvidia-fan-control --list-gpus` or by checking each card in nvidia-settings.
 
 ### Passively cooled / fanless GPUs
 If no GPU on the system exposes controllable fans (e.g. passively cooled cards), the tool degrades to **power-limit-only mode**: configured power limits are applied once (persisting in the driver exactly as they do in fan-control mode), then the process exits successfully with status 0. The shipped systemd unit uses `Restart=on-failure`, so a clean exit is *not* restarted so there is no restart loop. If you write your own unit with `Restart=always`, systemd will keep restarting a fanless system forever; use `Restart=on-failure` instead.

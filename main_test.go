@@ -12,6 +12,30 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 )
 
+func TestResolveCommand(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"no args runs the daemon", nil, "daemon"},
+		{"empty args runs the daemon", []string{}, "daemon"},
+		{"--list-gpus", []string{"--list-gpus"}, "list-gpus"},
+		{"-h", []string{"-h"}, "help"},
+		{"--help", []string{"--help"}, "help"},
+		{"misspelled flag is rejected", []string{"--list-gpus2"}, "unknown"},
+		{"stray word is rejected", []string{"daemon"}, "unknown"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := resolveCommand(tt.args); got != tt.want {
+				t.Errorf("resolveCommand(%v) = %q, want %q", tt.args, got, tt.want)
+			}
+		})
+	}
+}
+
 func standardRanges() []TemperatureRange {
 	return []TemperatureRange{
 		{MinTemperature: 0, MaxTemperature: 40, FanSpeed: 30, Hysteresis: 3},

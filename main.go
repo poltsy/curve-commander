@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -738,7 +739,120 @@ func runMonitoringLoop(config Config, count int, fanCounts []int, prevFanSpeeds 
 	}
 }
 
+const usageText = `usage: nvidia-fan-control [--list-gpus]
+
+  (no flags)   run the daemon; reads config.json from the working directory
+  --list-gpus  print each GPU's device index, name, fan count, temperature
+               and supported power-limit range, then exit.
+  -h, --help   show this help`
+
+// resolveCommand maps CLI arguments to what run() should do. Unknown arguments
+// are rejected so a typo fails loudly instead of silently starting the daemon.
+func resolveCommand(args []string) string {
+	if len(args) == 0 {
+		return "daemon"
+	}
+	switch args[0] {
+	case "--list-gpus":
+		return "list-gpus"
+	case "-h", "--help":
+		return "help"
+	default:
+		return "unknown"
+	}
+}
+
+// listGPUs implements the --list-gpus mode: a read-only summary of each GPU
+func listGPUs() int {
+	// One init attempt is enough here: this is an interactive command, so a
+	// missing driver should fail fast rather than block for nvmlInitTimeout
+	// the way the daemon's startup retry does.
+	if ret := nvml.Init(); ret != nvml.SUCCESS {
+		log.Printf("FATAL: unable to initialize NVML: %v", nvml.ErrorString(ret))
+		return 1
+	}
+	defer nvml.Shutdown()
+
+	count, ret := nvml.DeviceGetCount()
+	if ret != nvml.SUCCESS {
+		log.Printf("FATAL: unable to get NVIDIA device count: %v", nvml.ErrorString(ret))
+		return 1
+	}
+	if count == 0 {
+		fmt.Println("No NVIDIA devices found.")
+		return 0
+	}
+
+	fmt.Printf("Found %d NVIDIA device(s).\n", count)
+	for i := 0; i < count; i++ {
+		fmt.Println()
+		printGPUSummary(i)
+	}
+	return 0
+}
+
+// printGPUSummary prints the fields a config cares about for one GPU.
+func printGPUSummary(idx int) {
+	device, ret := nvml.DeviceGetHandleByIndex(idx)
+	if ret != nvml.SUCCESS {
+		fmt.Printf("GPU %d: unavailable (%s)\n", idx, nvml.ErrorString(ret))
+		return
+	}
+
+	name, ret := nvml.DeviceGetName(device)
+	if ret != nvml.SUCCESS {
+		name = fmt.Sprintf("<unknown: %s>", nvml.ErrorString(ret))
+	}
+	fmt.Printf("GPU %d: %s\n", idx, name)
+
+	fanCount, ret := nvml.DeviceGetNumFans(device)
+	switch {
+	case ret != nvml.SUCCESS:
+		fmt.Printf("  fans:        unavailable (%s)\n", nvml.ErrorString(ret))
+	case fanCount <= 0:
+		fmt.Println("  fans:        0 controllable")
+	default:
+		speeds := make([]string, fanCount)
+		for f := 0; f < fanCount; f++ {
+			if speed, ret := nvml.DeviceGetFanSpeed_v2(device, f); ret == nvml.SUCCESS {
+				speeds[f] = fmt.Sprintf("%d%%", speed)
+			} else {
+				speeds[f] = "?"
+			}
+		}
+		fmt.Printf("  fans:        %d controllable (current: %s)\n", fanCount, strings.Join(speeds, ", "))
+	}
+
+	if temp, ret := nvml.DeviceGetTemperature(device, nvml.TEMPERATURE_GPU); ret == nvml.SUCCESS {
+		fmt.Printf("  temperature: %d\u00b0C\n", temp)
+	} else {
+		fmt.Printf("  temperature: unavailable (%s)\n", nvml.ErrorString(ret))
+	}
+
+	minMW, maxMW, ret := nvml.DeviceGetPowerManagementLimitConstraints(device)
+	if ret != nvml.SUCCESS {
+		fmt.Printf("  power limit: unavailable (%s)\n", nvml.ErrorString(ret))
+		return
+	}
+	current := ""
+	if cur, ret := nvml.DeviceGetPowerManagementLimit(device); ret == nvml.SUCCESS {
+		current = fmt.Sprintf(" (current: %d W)", cur/1000)
+	}
+	fmt.Printf("  power limit: %d-%d W supported%s\n", minMW/1000, maxMW/1000, current)
+}
+
 func run() int {
+	switch resolveCommand(os.Args[1:]) {
+	case "list-gpus":
+		return listGPUs()
+	case "help":
+		fmt.Println(usageText)
+		return 0
+	case "unknown":
+		fmt.Fprintf(os.Stderr, "unknown argument %q\n\n%s\n", os.Args[1], usageText)
+		return 2
+	}
+
 	setupLogging()
 
 	config, err := loadConfiguration("config.json")
