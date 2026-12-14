@@ -14,6 +14,9 @@ import (
 
 const (
 	CriticalFanSpeed = 100
+	// defaultCriticalTemp is used when critical_temp is unset. reconcileCriticalTemp
+	// adjusts this value at startup when the hardware reports thresholds.
+	defaultCriticalTemp = 88
 )
 
 type PowerLimitConfig struct {
@@ -144,7 +147,7 @@ func loadConfiguration(configPath string) (Config, error) {
 	}
 
 	if config.CriticalTemp <= 0 {
-		config.CriticalTemp = 105
+		config.CriticalTemp = defaultCriticalTemp
 		log.Printf("INFO: critical_temp not set, defaulting to %d°C.", config.CriticalTemp)
 	}
 
@@ -159,6 +162,64 @@ func loadConfiguration(configPath string) (Config, error) {
 
 	log.Println("INFO: Configuration loaded and validated.")
 	return config, nil
+}
+
+// clampCriticalTempToHardware adjusts a configured critical temperature
+// against hardware-reported thermal thresholds (°C). A threshold of 0 means
+// it is unsupported/unknown.
+func clampCriticalTempToHardware(critical, slowdown, shutdown int) int {
+	if shutdown > 0 && critical >= shutdown {
+		return shutdown - 1
+	}
+	return critical
+}
+
+// reconcileCriticalTemp queries the thermal thresholds NVML exposes for each
+// GPU (best effort) and adjusts config.CriticalTemp so emergency cooling can
+// engage before the hardware shuts down. With multiple GPUs, the most restrictive
+// threshold wins.
+func reconcileCriticalTemp(config Config, count int) Config {
+	worstSlowdown, worstShutdown := 0, 0
+
+	for i := 0; i < count; i++ {
+		device, ret := nvml.DeviceGetHandleByIndex(i)
+		if ret != nvml.SUCCESS {
+			continue
+		}
+
+		if v, retS := nvml.DeviceGetTemperatureThreshold(device, nvml.TEMPERATURE_THRESHOLD_SLOWDOWN); retS == nvml.SUCCESS {
+			log.Printf("INFO: GPU %d reports slowdown threshold %d°C.", i, v)
+			if worstSlowdown == 0 || int(v) < worstSlowdown {
+				worstSlowdown = int(v)
+			}
+		} else if retS != nvml.ERROR_NOT_SUPPORTED {
+			log.Printf("WARN: Unable to query slowdown threshold for GPU %d: %v", i, nvml.ErrorString(retS))
+		}
+
+		if v, retS := nvml.DeviceGetTemperatureThreshold(device, nvml.TEMPERATURE_THRESHOLD_SHUTDOWN); retS == nvml.SUCCESS {
+			log.Printf("INFO: GPU %d reports shutdown threshold %d°C.", i, v)
+			if worstShutdown == 0 || int(v) < worstShutdown {
+				worstShutdown = int(v)
+			}
+		} else if retS != nvml.ERROR_NOT_SUPPORTED {
+			log.Printf("WARN: Unable to query shutdown threshold for GPU %d: %v", i, nvml.ErrorString(retS))
+		}
+	}
+
+	if worstSlowdown == 0 && worstShutdown == 0 {
+		log.Printf("INFO: NVML reports no hardware thermal thresholds (common on GeForce cards); using critical_temp=%d°C from config.", config.CriticalTemp)
+		return config
+	}
+
+	adjusted := clampCriticalTempToHardware(config.CriticalTemp, worstSlowdown, worstShutdown)
+	if adjusted != config.CriticalTemp {
+		log.Printf("WARN: critical_temp %d°C is at or above the hardware shutdown threshold (%d°C); clamped to %d°C so emergency cooling can fire before shutdown.", config.CriticalTemp, worstShutdown, adjusted)
+		config.CriticalTemp = adjusted
+	}
+	if worstSlowdown > 0 && config.CriticalTemp >= worstSlowdown {
+		log.Printf("WARN: critical_temp (%d°C) is at or above the hardware slowdown threshold (%d°C); the driver may begin thermal throttling before emergency cooling engages. Consider lowering critical_temp.", config.CriticalTemp, worstSlowdown)
+	}
+	return config
 }
 
 func initializeNVML() (cleanupFunc func(), err error) {
@@ -497,6 +558,8 @@ func run() int {
 		log.Printf("FATAL: %v", err)
 		return 1
 	}
+
+	config = reconcileCriticalTemp(config, count)
 
 	applyPowerLimit(config, count)
 

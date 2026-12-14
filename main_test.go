@@ -522,8 +522,8 @@ func TestLoadConfiguration_CriticalTempDefault(t *testing.T) {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
 
-	if config.CriticalTemp != 105 {
-		t.Errorf("CriticalTemp = %d, want 105 (default)", config.CriticalTemp)
+	if config.CriticalTemp != defaultCriticalTemp {
+		t.Errorf("CriticalTemp = %d, want %d (default)", config.CriticalTemp, defaultCriticalTemp)
 	}
 }
 
@@ -542,8 +542,8 @@ func TestLoadConfiguration_CriticalTempZero(t *testing.T) {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
 
-	if config.CriticalTemp != 105 {
-		t.Errorf("CriticalTemp = %d, want 105 (default for zero)", config.CriticalTemp)
+	if config.CriticalTemp != defaultCriticalTemp {
+		t.Errorf("CriticalTemp = %d, want %d (default for zero)", config.CriticalTemp, defaultCriticalTemp)
 	}
 }
 
@@ -562,8 +562,43 @@ func TestLoadConfiguration_CriticalTempNegative(t *testing.T) {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
 
-	if config.CriticalTemp != 105 {
-		t.Errorf("CriticalTemp = %d, want 105 (default for negative)", config.CriticalTemp)
+	if config.CriticalTemp != defaultCriticalTemp {
+		t.Errorf("CriticalTemp = %d, want %d (default for negative)", config.CriticalTemp, defaultCriticalTemp)
+	}
+}
+
+func TestClampCriticalTempToHardware(t *testing.T) {
+	tests := []struct {
+		name     string
+		critical int
+		slowdown int
+		shutdown int
+		expected int
+	}{
+		{"Unsupported thresholds leave critical unchanged", 90, 0, 0, 90},
+		{"Critical below shutdown unchanged", 70, 0, 96, 70},
+		{"Critical equal to shutdown clamped", 96, 0, 96, 95},
+		{"Critical above shutdown clamped", 105, 0, 96, 95},
+		{"Slowdown alone never clamps", 97, 96, 0, 97},
+		{"Slowdown and shutdown: shutdown wins", 105, 96, 101, 100},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := clampCriticalTempToHardware(tt.critical, tt.slowdown, tt.shutdown)
+			if got != tt.expected {
+				t.Errorf("clampCriticalTempToHardware(%d, %d, %d) = %d, want %d",
+					tt.critical, tt.slowdown, tt.shutdown, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestDefaultCriticalTempSane(t *testing.T) {
+	// The default must be below typical consumer thermal slowdown points so
+	// emergency cooling can engage on GeForce cards.
+	if defaultCriticalTemp < 70 || defaultCriticalTemp > 95 {
+		t.Errorf("defaultCriticalTemp = %d, expected a sane consumer value in [70, 95]", defaultCriticalTemp)
 	}
 }
 
