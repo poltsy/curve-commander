@@ -26,6 +26,7 @@ type PowerLimitConfig struct {
 
 type Config struct {
 	TimeToUpdate      int                `json:"time_to_update"`
+	MinHoldTime       int                `json:"min_hold_time"`
 	TemperatureRanges []TemperatureRange `json:"temperature_ranges"`
 	CriticalTemp      int                `json:"critical_temp,omitempty"`
 	PowerLimits       []PowerLimitConfig `json:"power_limits,omitempty"`
@@ -36,6 +37,26 @@ type TemperatureRange struct {
 	MaxTemperature int `json:"max_temperature"`
 	FanSpeed       int `json:"fan_speed"`
 	Hysteresis     int `json:"hysteresis"`
+	// HysteresisUp/HysteresisDown optionally override Hysteresis per
+	// direction. A nil pointer means "unset" and falls back to Hysteresis;
+	// an explicit value (including 0) is honored, so one direction can switch
+	// immediately even while the other keeps a deadband.
+	HysteresisUp   *int `json:"hysteresis_up,omitempty"`
+	HysteresisDown *int `json:"hysteresis_down,omitempty"`
+}
+
+func (r TemperatureRange) hysteresisUp() int {
+	if r.HysteresisUp != nil {
+		return *r.HysteresisUp
+	}
+	return r.Hysteresis
+}
+
+func (r TemperatureRange) hysteresisDown() int {
+	if r.HysteresisDown != nil {
+		return *r.HysteresisDown
+	}
+	return r.Hysteresis
 }
 
 func loadConfig(file string) (Config, error) {
@@ -95,11 +116,11 @@ func getFanSpeedForTemperature(temp, prevSpeed int, ranges []TemperatureRange) i
 	currentRange := ranges[currentRangeIdx]
 
 	if targetRangeIdx > currentRangeIdx {
-		if temp > currentRange.MaxTemperature+currentRange.Hysteresis {
+		if temp > currentRange.MaxTemperature+currentRange.hysteresisUp() {
 			return ranges[targetRangeIdx].FanSpeed
 		}
 	} else {
-		if temp <= currentRange.MinTemperature-currentRange.Hysteresis {
+		if temp <= currentRange.MinTemperature-currentRange.hysteresisDown() {
 			return ranges[targetRangeIdx].FanSpeed
 		}
 	}
@@ -124,6 +145,11 @@ func loadConfiguration(configPath string) (Config, error) {
 		config.TimeToUpdate = 5
 	}
 
+	if config.MinHoldTime < 0 {
+		log.Printf("WARN: min_hold_time (%d) is negative, clamping to 0 (hold disabled).", config.MinHoldTime)
+		config.MinHoldTime = 0
+	}
+
 	if len(config.TemperatureRanges) == 0 {
 		return config, fmt.Errorf("temperature_ranges must not be empty")
 	}
@@ -137,6 +163,12 @@ func loadConfiguration(configPath string) (Config, error) {
 		}
 		if r.Hysteresis < 0 {
 			return config, fmt.Errorf("range %d: hysteresis (%d) must not be negative", i, r.Hysteresis)
+		}
+		if r.HysteresisUp != nil && *r.HysteresisUp < 0 {
+			return config, fmt.Errorf("range %d: hysteresis_up (%d) must not be negative", i, *r.HysteresisUp)
+		}
+		if r.HysteresisDown != nil && *r.HysteresisDown < 0 {
+			return config, fmt.Errorf("range %d: hysteresis_down (%d) must not be negative", i, *r.HysteresisDown)
 		}
 		if i > 0 {
 			prev := config.TemperatureRanges[i-1]
@@ -468,7 +500,34 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 	}
 }
 
-func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][]int, forceUpdate bool) {
+// speedHoldTracker enforces a minimum hold time on fan speed decreases: once
+// a fan speed is raised, drops are suppressed for at least MinHoldTime.
+type speedHoldTracker struct {
+	minHold   time.Duration
+	lastRaise [][]time.Time // [device][fan]; zero value = never raised
+}
+
+func newSpeedHoldTracker(minHoldSeconds int, count int, fanCounts []int) *speedHoldTracker {
+	lastRaise := make([][]time.Time, count)
+	for i := 0; i < count; i++ {
+		lastRaise[i] = make([]time.Time, fanCounts[i])
+	}
+	return &speedHoldTracker{minHold: time.Duration(minHoldSeconds) * time.Second, lastRaise: lastRaise}
+}
+
+// Raises always pass through and reset the hold window; drops are allowed once the window has elapsed.
+func (t *speedHoldTracker) resolve(deviceIdx, fanIdx, prevSpeed, proposed int, now time.Time) int {
+	if proposed > prevSpeed {
+		t.lastRaise[deviceIdx][fanIdx] = now
+		return proposed
+	}
+	if proposed < prevSpeed && t.minHold > 0 && now.Sub(t.lastRaise[deviceIdx][fanIdx]) < t.minHold {
+		return prevSpeed
+	}
+	return proposed
+}
+
+func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][]int, hold *speedHoldTracker, forceUpdate bool) {
 	for i := 0; i < count; i++ {
 		if fanCounts[i] == 0 {
 			continue
@@ -494,6 +553,7 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 
 		for fanIdx := 0; fanIdx < fanCounts[i]; fanIdx++ {
 			newFanSpeed := getFanSpeedForTemperature(tempInt, prevFanSpeeds[i][fanIdx], config.TemperatureRanges)
+			newFanSpeed = hold.resolve(i, fanIdx, prevFanSpeeds[i][fanIdx], newFanSpeed, time.Now())
 
 			if forceUpdate || newFanSpeed != prevFanSpeeds[i][fanIdx] {
 				ret = nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_MANUAL)
@@ -518,10 +578,10 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 	}
 }
 
-func runMonitoringLoop(config Config, count int, fanCounts []int, prevFanSpeeds [][]int, stopChan <-chan struct{}) {
+func runMonitoringLoop(config Config, count int, fanCounts []int, prevFanSpeeds [][]int, hold *speedHoldTracker, stopChan <-chan struct{}) {
 	log.Println("INFO: Starting monitoring loop...")
 
-	processDevices(config, count, fanCounts, prevFanSpeeds, true)
+	processDevices(config, count, fanCounts, prevFanSpeeds, hold, true)
 
 	ticker := time.NewTicker(time.Duration(config.TimeToUpdate) * time.Second)
 	defer ticker.Stop()
@@ -532,7 +592,7 @@ func runMonitoringLoop(config Config, count int, fanCounts []int, prevFanSpeeds 
 			log.Println("INFO: Received shutdown signal, stopping monitoring loop...")
 			return
 		case <-ticker.C:
-			processDevices(config, count, fanCounts, prevFanSpeeds, false)
+			processDevices(config, count, fanCounts, prevFanSpeeds, hold, false)
 		}
 	}
 }
@@ -563,6 +623,11 @@ func run() int {
 
 	applyPowerLimit(config, count)
 
+	holdTracker := newSpeedHoldTracker(config.MinHoldTime, count, fanCounts)
+	if config.MinHoldTime > 0 {
+		log.Printf("INFO: Fan speed decreases are held for at least %d second(s) after each raise.", config.MinHoldTime)
+	}
+
 	hasControllableFans := false
 	for _, fc := range fanCounts {
 		if fc > 0 {
@@ -590,7 +655,7 @@ func run() int {
 		os.Exit(1)
 	}()
 
-	runMonitoringLoop(config, count, fanCounts, prevFanSpeeds, stopChan)
+	runMonitoringLoop(config, count, fanCounts, prevFanSpeeds, holdTracker, stopChan)
 
 	// Note: power limits are intentionally NOT reset on shutdown.
 	resetFansToAuto(count, fanCounts)
