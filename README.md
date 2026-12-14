@@ -68,27 +68,26 @@ edit the file `config.json` with the following structure:
 If no GPU on the system exposes controllable fans (e.g. passively cooled cards), the tool degrades to **power-limit-only mode**: configured power limits are applied once (persisting in the driver exactly as they do in fan-control mode), then the process exits successfully with status 0. The shipped systemd unit uses `Restart=on-failure`, so a clean exit is *not* restarted so there is no restart loop. If you write your own unit with `Restart=always`, systemd will keep restarting a fanless system forever; use `Restart=on-failure` instead.
 
 ## Service
-```bash
-sudo nano /etc/systemd/system/nvidia-fan-control.service
-```
-update WorkingDirectory and set the path to your config file
+The easiest way is `sudo ./service_install.sh`: it builds, installs the binary, config, and unit, and starts the service. To set it up by hand, create `/etc/systemd/system/nvidia-fan-control.service` with the following (this is exactly the shipped [nvidia-fan-control.service](nvidia-fan-control.service); adjust `WorkingDirectory` if your config lives elsewhere):
 ```
 [Unit]
-Description=NVIDIA Fan Control Service
-After=network.target
+Description=NVIDIA Fan Control - GPU fan speed manager
 
 [Service]
-ExecStart=/usr/bin/sudo /usr/local/bin/nvidia-fan-control
-WorkingDirectory=/path/to/your/config
+Type=simple
+ExecStart=/usr/local/bin/nvidia-fan-control
+WorkingDirectory=/etc/nvidia-fan-control
 StandardOutput=journal
 StandardError=journal
-Restart=always
-User=root
-Group=root
+Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
 ```
+Notes:
+- `Restart=on-failure`, not `Restart=always`: on a fanless system the tool exits successfully (see above), and `Restart=always` would turn that into an endless restart loop.
+- No `sleep` or `nvidia-persistenced` dependency: the binary probes NVML itself at startup and retries for up to 60 s, so an early boot just waits for the driver to answer instead of guessing.
 
 ```bash
 sudo systemctl daemon-reload

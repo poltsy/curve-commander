@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/NVIDIA/go-nvml/pkg/nvml"
 )
 
 func standardRanges() []TemperatureRange {
@@ -1106,6 +1108,53 @@ func TestLoadConfiguration_MinHoldTimeSet(t *testing.T) {
 	}
 	if config.MinHoldTime != 120 {
 		t.Errorf("MinHoldTime = %d, want 120", config.MinHoldTime)
+	}
+}
+
+func TestRetryNVMLInit_SuccessOnFirstTry(t *testing.T) {
+	calls := 0
+	ret := retryNVMLInit(func() nvml.Return {
+		calls++
+		return nvml.SUCCESS
+	}, time.Second, 10*time.Millisecond)
+	if ret != nvml.SUCCESS {
+		t.Errorf("ret = %v, want SUCCESS", ret)
+	}
+	if calls != 1 {
+		t.Errorf("calls = %d, want 1", calls)
+	}
+}
+
+func TestRetryNVMLInit_EventuallySucceeds(t *testing.T) {
+	calls := 0
+	ret := retryNVMLInit(func() nvml.Return {
+		calls++
+		if calls < 4 {
+			return nvml.ERROR_DRIVER_NOT_LOADED
+		}
+		return nvml.SUCCESS
+	}, 5*time.Second, 10*time.Millisecond)
+	if ret != nvml.SUCCESS {
+		t.Errorf("ret = %v, want SUCCESS", ret)
+	}
+	if calls != 4 {
+		t.Errorf("calls = %d, want 4", calls)
+	}
+}
+
+func TestRetryNVMLInit_GivesUpAfterTimeout(t *testing.T) {
+	calls := 0
+	ret := retryNVMLInit(func() nvml.Return {
+		calls++
+		return nvml.ERROR_DRIVER_NOT_LOADED
+	}, 150*time.Millisecond, 10*time.Millisecond)
+	if ret == nvml.SUCCESS {
+		t.Error("expected failure after timeout, got SUCCESS")
+	}
+	// Bounded work: with a 150ms timeout and 10ms interval we expect roughly
+	// timeout/interval attempts, not an endless stream.
+	if calls < 2 || calls > 50 {
+		t.Errorf("calls = %d, expected a bounded retry count", calls)
 	}
 }
 

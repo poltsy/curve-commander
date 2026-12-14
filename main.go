@@ -182,8 +182,8 @@ func (d *logDeduper) remember(key string) bool {
 	return true
 }
 
-// dedupedLog is used for messages emitted from the monitoring loop, which runs
-// every time_to_update seconds and must not repeat itself.
+// dedupedLog is used for messages emitted from loops that repeat: the
+// monitoring loop (every time_to_update seconds) and the startup NVML retry.
 var dedupedLog = newLogDeduper()
 
 func loadConfiguration(configPath string) (Config, error) {
@@ -306,10 +306,37 @@ func reconcileCriticalTemp(config Config, count int) Config {
 	return config
 }
 
+const (
+	// nvmlInitRetryInterval is how long to wait between attempts to initialize
+	// NVML while the driver is still coming up (early boot, module loading).
+	nvmlInitRetryInterval = 2 * time.Second
+	// nvmlInitTimeout is how long to keep trying before giving up. Probing
+	// NVML directly is the only trustworthy readiness signal.
+	nvmlInitTimeout = 60 * time.Second
+)
+
+// retryNVMLInit calls initFn until it succeeds or timeout elapses, waiting
+// interval between attempts. Used at startup so an early-boot service start
+// waits for the driver instead of failing or sleeping blind.
+func retryNVMLInit(initFn func() nvml.Return, timeout, interval time.Duration) nvml.Return {
+	deadline := time.Now().Add(timeout)
+	for {
+		ret := initFn()
+		if ret == nvml.SUCCESS {
+			return nvml.SUCCESS
+		}
+		if !time.Now().Before(deadline) {
+			return ret
+		}
+		dedupedLog.logf("WARN: NVML not ready yet (%s); retrying in %v...", nvml.ErrorString(ret), interval)
+		time.Sleep(interval)
+	}
+}
+
 func initializeNVML() (cleanupFunc func(), err error) {
-	ret := nvml.Init()
+	ret := retryNVMLInit(nvml.Init, nvmlInitTimeout, nvmlInitRetryInterval)
 	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("unable to initialize NVML: %v", nvml.ErrorString(ret))
+		return nil, fmt.Errorf("unable to initialize NVML after %v of retries: %v", nvmlInitTimeout, nvml.ErrorString(ret))
 	}
 
 	// Idempotent: the forced-exit path in run() may call cleanup concurrently

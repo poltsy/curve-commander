@@ -1,10 +1,8 @@
 [Unit]
 Description=NVIDIA Fan Control - GPU fan speed manager
-After=network.target nvidia-persistenced.service
 
 [Service]
 Type=simple
-ExecStartPre=/bin/sleep 60
 ExecStart=/usr/local/bin/nvidia-fan-control
 WorkingDirectory=/etc/nvidia-fan-control
 StandardOutput=journal
