@@ -1109,6 +1109,43 @@ func TestLoadConfiguration_MinHoldTimeSet(t *testing.T) {
 	}
 }
 
+func TestLoadConfiguration_KillProcessesDefault(t *testing.T) {
+	content := `{
+		"time_to_update": 5,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		]
+	}`
+	configPath := createTempConfig(t, content)
+
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.KillProcesses {
+		t.Error("KillProcesses = true, want false (killing must be opt-in)")
+	}
+}
+
+func TestLoadConfiguration_KillProcessesOptIn(t *testing.T) {
+	content := `{
+		"time_to_update": 5,
+		"temperature_ranges": [
+			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+		],
+		"kill_processes": true
+	}`
+	configPath := createTempConfig(t, content)
+
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if !config.KillProcesses {
+		t.Error("KillProcesses = false, want true")
+	}
+}
+
 func captureLogOutput(t *testing.T, fn func()) string {
 	var buf bytes.Buffer
 	old := log.Writer()

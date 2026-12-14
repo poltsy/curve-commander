@@ -31,7 +31,11 @@ type Config struct {
 	MinHoldTime       int                `json:"min_hold_time"`
 	TemperatureRanges []TemperatureRange `json:"temperature_ranges"`
 	CriticalTemp      int                `json:"critical_temp,omitempty"`
-	PowerLimits       []PowerLimitConfig `json:"power_limits,omitempty"`
+	// KillProcesses opts into terminating GPU processes during emergency
+	// cooling. Off by default: killing processes can take down a desktop
+	// session, so it must be asked for explicitly.
+	KillProcesses bool               `json:"kill_processes"`
+	PowerLimits   []PowerLimitConfig `json:"power_limits,omitempty"`
 }
 
 type TemperatureRange struct {
@@ -495,7 +499,7 @@ var killAttempts = make(map[uint32]time.Time)
 // only accessed from the monitoring loop's goroutine.
 var criticalActive []bool
 
-func handleCriticalTemperature(device nvml.Device, deviceIdx int, fanCount int, prevFanSpeeds []int) {
+func handleCriticalTemperature(device nvml.Device, deviceIdx int, fanCount int, prevFanSpeeds []int, killEnabled bool) {
 	for fanIdx := 0; fanIdx < fanCount; fanIdx++ {
 		if prevFanSpeeds[fanIdx] == CriticalFanSpeed {
 			// Already at emergency speed; skip the redundant NVML writes and
@@ -518,7 +522,11 @@ func handleCriticalTemperature(device nvml.Device, deviceIdx int, fanCount int, 
 		}
 	}
 
-	killGPUProcesses(device, deviceIdx)
+	if killEnabled {
+		killGPUProcesses(device, deviceIdx)
+	} else {
+		dedupedLog.logf("INFO: kill_processes is disabled; running processes on GPU %d are not terminated.", deviceIdx)
+	}
 }
 
 func killGPUProcesses(device nvml.Device, deviceIdx int) {
@@ -652,7 +660,7 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 				criticalActive[i] = true
 				log.Printf("CRITICAL: GPU %d temperature %d°C exceeds critical threshold! Activating emergency cooling.", i, tempInt)
 			}
-			handleCriticalTemperature(device, i, fanCounts[i], prevFanSpeeds[i])
+			handleCriticalTemperature(device, i, fanCounts[i], prevFanSpeeds[i], config.KillProcesses)
 			continue
 		}
 		criticalActive[i] = false

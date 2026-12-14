@@ -6,6 +6,7 @@
       { "min_temperature": 60,  "max_temperature": 80, "fan_speed": 70, "hysteresis": 3 },
       { "min_temperature": 80,  "max_temperature": 100,"fan_speed": 100,"hysteresis": 3 }
     ],
+    "kill_processes": false,
     "power_limits": [
       { "gpu_index": 0, "limit_w": 250 },
       { "gpu_index": 1, "limit_w": 300 }

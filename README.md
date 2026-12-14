@@ -28,6 +28,7 @@ edit the file `config.json` with the following structure:
       { "min_temperature": 80,  "max_temperature": 100,"fan_speed": 100,"hysteresis": 3 }
     ],
     "critical_temp": 95,
+    "kill_processes": false,
     "power_limits": [
       { "gpu_index": 0, "limit_w": 250 },
       { "gpu_index": 1, "limit_w": 300 }
@@ -41,7 +42,8 @@ edit the file `config.json` with the following structure:
 | `time_to_update` | int | Yes (default: 5) | Seconds between temperature checks. Must be > 0. |
 | `min_hold_time` | int | No (default: 0 = disabled) | Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, so a workload whose temperature keeps swinging holds the higher speed instead of ramping up and down (the acoustically less annoying option). Must be ≥ 0. Complements `hysteresis` (temperature-domain damping) with time-domain damping. |
 | `temperature_ranges` | array of objects | Yes | Contiguous, non-overlapping ranges that map GPU temp to fan speed %. Each range must start where the previous one ends (`min_temperature == prev.max_temperature`). |
-| `critical_temp` | int | No (default: 88) | Temperature at which emergency cooling kicks in and fans go to 100 % and running processes are killed. Must be > 0. When the driver exposes hardware thermal thresholds via NVML, `critical_temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold. Set this explicitly for your card. |
+| `critical_temp` | int | No (default: 88) | Temperature at which emergency cooling kicks in and fans go to 100 % (and running processes are terminated if `kill_processes` is enabled). Must be > 0. When the driver exposes hardware thermal thresholds via NVML, `critical_temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold. Set this explicitly for your card. |
+| `kill_processes` | bool | No (default: false) | When a GPU reaches `critical_temp`, terminate all compute and graphics processes using it, in addition to pinning fans to 100 %. Off by default, because killing processes can take down a desktop session. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. |
 | `power_limits` | array of objects | No | Per-GPU power limit overrides. Each entry specifies a GPU index and the desired maximum power draw in **watts**. Values outside the device's supported range are clamped automatically. Omit or leave empty to skip power management entirely. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts. |
 
 ### Temperature Range Object
