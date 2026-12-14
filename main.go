@@ -17,6 +17,12 @@ import (
 
 const (
 	CriticalFanSpeed = 100
+	// firstRangeFloorC is the implicit lower bound of the first temperature
+	// range. NVML cannot report sub-zero temperatures (reads below 0 °C fail
+	// with NVML_ERROR_UNKNOWN instead), so 0 °C is as low as a reading can
+	// ever go and the first range effectively means "everything colder than
+	// the second range's max_temperature".
+	firstRangeFloorC = 0
 	// defaultCriticalTemp is used when critical_temp is unset. reconcileCriticalTemp
 	// adjusts this value at startup when the hardware reports thresholds.
 	defaultCriticalTemp = 88
@@ -40,7 +46,12 @@ type Config struct {
 }
 
 type TemperatureRange struct {
-	MinTemperature int `json:"min_temperature"`
+	// MinTemperature is derived during validation, never read from JSON:
+	// ranges are contiguous by construction (the first starts at absolute
+	// zero, each later one where the previous ends), so configs only need
+	// max_temperature. Older configs may still carry min_temperature;
+	// encoding/json ignores it.
+	MinTemperature int `json:"-"`
 	MaxTemperature int `json:"max_temperature"`
 	FanSpeed       int `json:"fan_speed"`
 	Hysteresis     int `json:"hysteresis"`
@@ -207,9 +218,12 @@ func loadConfiguration(configPath string) (Config, error) {
 		return config, fmt.Errorf("temperature_ranges must not be empty")
 	}
 
-	for i, r := range config.TemperatureRanges {
-		if r.MinTemperature >= r.MaxTemperature {
-			return config, fmt.Errorf("range %d: min_temperature (%d) must be less than max_temperature (%d)", i, r.MinTemperature, r.MaxTemperature)
+	// Range bounds are derived, as each range starts where the previous one ends
+	floor := firstRangeFloorC
+	for i := range config.TemperatureRanges {
+		r := &config.TemperatureRanges[i]
+		if r.MaxTemperature <= floor {
+			return config, fmt.Errorf("range %d: max_temperature (%d) must be greater than %d", i, r.MaxTemperature, floor)
 		}
 		if r.FanSpeed < 0 || r.FanSpeed > 100 {
 			return config, fmt.Errorf("range %d: fan_speed (%d) must be between 0 and 100", i, r.FanSpeed)
@@ -223,12 +237,8 @@ func loadConfiguration(configPath string) (Config, error) {
 		if r.HysteresisDown != nil && *r.HysteresisDown < 0 {
 			return config, fmt.Errorf("range %d: hysteresis_down (%d) must not be negative", i, *r.HysteresisDown)
 		}
-		if i > 0 {
-			prev := config.TemperatureRanges[i-1]
-			if r.MinTemperature != prev.MaxTemperature {
-				return config, fmt.Errorf("range %d: min_temperature (%d) must equal previous range max_temperature (%d) to avoid gaps", i, r.MinTemperature, prev.MaxTemperature)
-			}
-		}
+		r.MinTemperature = floor
+		floor = r.MaxTemperature
 	}
 
 	if config.CriticalTemp <= 0 {

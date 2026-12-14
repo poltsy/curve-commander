@@ -641,18 +641,21 @@ func TestLoadConfiguration_EmptyRanges(t *testing.T) {
 	}
 }
 
-func TestLoadConfiguration_InvertedRange(t *testing.T) {
+func TestLoadConfiguration_DecreasingMaxTemperature(t *testing.T) {
+	// Range bounds are derived from max_temperature alone, so a decreasing
+	// max_temperature is the only "inverted range" left to reject.
 	content := `{
 		"time_to_update": 5,
 		"temperature_ranges": [
-			{"min_temperature": 80, "max_temperature": 40, "fan_speed": 50, "hysteresis": 3}
+			{"max_temperature": 40, "fan_speed": 50, "hysteresis": 3},
+			{"max_temperature": 30, "fan_speed": 70, "hysteresis": 3}
 		]
 	}`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
 	if err == nil {
-		t.Error("Expected error for inverted range, got nil")
+		t.Error("Expected error for decreasing max_temperature, got nil")
 	}
 }
 
@@ -701,19 +704,28 @@ func TestLoadConfiguration_NegativeHysteresis(t *testing.T) {
 	}
 }
 
-func TestLoadConfiguration_NonContiguousRanges(t *testing.T) {
+func TestLoadConfiguration_MinTemperatureIsIgnored(t *testing.T) {
+	// Old configs may carry min_temperature; it must be ignored and the lower
+	// bounds derived instead: first range starts at 0 °C, each later one
+	// where the previous ends.
 	content := `{
 		"time_to_update": 5,
 		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis": 3},
+			{"min_temperature": 999, "max_temperature": 40, "fan_speed": 30, "hysteresis": 3},
 			{"min_temperature": 50, "max_temperature": 100, "fan_speed": 70, "hysteresis": 3}
 		]
 	}`
 	configPath := createTempConfig(t, content)
 
-	_, err := loadConfiguration(configPath)
-	if err == nil {
-		t.Error("Expected error for non-contiguous ranges, got nil")
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.TemperatureRanges[0].MinTemperature != firstRangeFloorC {
+		t.Errorf("range 0 MinTemperature = %d, want %d", config.TemperatureRanges[0].MinTemperature, firstRangeFloorC)
+	}
+	if config.TemperatureRanges[1].MinTemperature != 40 {
+		t.Errorf("range 1 MinTemperature = %d, want 40 (previous max)", config.TemperatureRanges[1].MinTemperature)
 	}
 }
 

@@ -117,10 +117,10 @@ Edit `config.json` with the following structure:
     "time_to_update": 5,
     "min_hold_time": 0,
     "temperature_ranges": [
-      { "min_temperature": 0,   "max_temperature": 40, "fan_speed": 30, "hysteresis": 3 },
-      { "min_temperature": 40,  "max_temperature": 60, "fan_speed": 40, "hysteresis": 3 },
-      { "min_temperature": 60,  "max_temperature": 80, "fan_speed": 70, "hysteresis": 3 },
-      { "min_temperature": 80,  "max_temperature": 100,"fan_speed": 100,"hysteresis": 3 }
+      { "max_temperature": 40, "fan_speed": 30, "hysteresis": 3 },
+      { "max_temperature": 60, "fan_speed": 40, "hysteresis": 3 },
+      { "max_temperature": 80, "fan_speed": 70, "hysteresis": 3 },
+      { "max_temperature": 100,"fan_speed": 100,"hysteresis": 3 }
     ],
     "critical_temp": 95,
     "kill_processes": false,
@@ -137,7 +137,7 @@ Edit `config.json` with the following structure:
 |-------|------|----------|-------------|
 | `time_to_update` | int | No (default: 5) | Seconds between temperature checks. Values ≤ 0 are warned about and replaced with the default. |
 | `min_hold_time` | int | No (default: 0 = disabled) | Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, so a workload whose temperature keeps swinging holds the higher speed instead of ramping up and down (the acoustically less annoying option). Negative values are warned about and clamped to 0 (hold disabled). Complements `hysteresis` (temperature-domain damping) with time-domain damping. |
-| `temperature_ranges` | array of objects | Yes | Contiguous, non-overlapping ranges that map GPU temp to fan speed %. Each range must start where the previous one ends (`min_temperature == prev.max_temperature`). |
+| `temperature_ranges` | array of objects | Yes | Ordered ranges that map GPU temp to fan speed %. Each `max_temperature` must be greater than the previous range's. Lower bounds are derived, not configured: the first range covers everything below the second range's max, and each later range starts where the previous one ends. |
 | `critical_temp` | int | No (default: 88) | Temperature at which emergency cooling kicks in and fans go to 100 % (and running processes are terminated if `kill_processes` is enabled). Values ≤ 0 fall back to the default. When the driver exposes hardware thermal thresholds via NVML, `critical_temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold. Set this explicitly for your card. |
 | `kill_processes` | bool | No (default: false) | When a GPU reaches `critical_temp`, terminate all compute and graphics processes using it, in addition to pinning fans to 100 %. Off by default, because killing processes can take down a desktop session. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. |
 | `power_limits` | array of objects | No | Per-GPU power limit overrides. Each entry specifies a GPU index and the desired maximum power draw in **watts**. Values outside the device's supported range are clamped automatically. Omit or leave empty to skip power management entirely. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts. |
@@ -146,12 +146,13 @@ Edit `config.json` with the following structure:
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `min_temperature` | int | Yes | Lower bound (inclusive). Must equal previous range's max, except for the first entry. |
-| `max_temperature` | int | Yes | Upper bound (exclusive), ranges are half-open `[min, max)`. For the last range the upper bound is unbounded: any temperature ≥ its `min_temperature` maps to it. |
+| `max_temperature` | int | Yes | Upper bound (exclusive), ranges are half-open `[min, max)` with the lower bound derived as above. For the last range the upper bound is unbounded: any temperature ≥ its lower bound maps to it. |
 | `fan_speed` | int | Yes | Fan speed percentage: 0–100. |
 | `hysteresis` | int | No (default: `0`) | Deadband in °C to prevent fan oscillation when temperature hovers at a boundary. Applied to **both** directions unless overridden per direction. |
 | `hysteresis_up` | int | No (default: `hysteresis`) | Optional per-direction override: deadband in °C applied when temperature **rises** into a hotter range. Set to `0` to make rising transitions immediate regardless of `hysteresis`. Must be ≥ 0. |
 | `hysteresis_down` | int | No (default: `hysteresis`) | Optional per-direction override: deadband in °C applied when temperature **falls** into a cooler range. Set to `0` to make falling transitions immediate regardless of `hysteresis`. Must be ≥ 0. |
+
+Older config files may still carry a `min_temperature` key; it is silently ignored as the lower bounds are derived from `max_temperature` alone.
 
 ### Power Limit Object
 | Field | Type | Description |
