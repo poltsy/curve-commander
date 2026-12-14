@@ -5,7 +5,7 @@ After=network.target nvidia-persistenced.service
 [Service]
 Type=simple
 ExecStartPre=/bin/sleep 60
-ExecStart=/usr/local/bin/nvidia_fan_control
+ExecStart=/usr/local/bin/nvidia-fan-control
 WorkingDirectory=/etc/nvidia-fan-control
 StandardOutput=journal
 StandardError=journal

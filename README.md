@@ -8,12 +8,12 @@ A lightweight Linux utility for monitoring GPU temperatures and dynamically cont
 
 ## Build
 ```bash
-go build -o nvidia_fan_control
+go build -o nvidia-fan-control
 ```
 
 ## Installation
 ```bash
-sudo mv nvidia_fan_control /usr/local/bin/
+sudo mv nvidia-fan-control /usr/local/bin/
 ```
 
 ## Configuration
@@ -33,7 +33,7 @@ edit the file `config.json` with the following structure
 
 ## Service
 ```bash
-sudo nano /etc/systemd/system/nvidia_fan_control.service
+sudo nano /etc/systemd/system/nvidia-fan-control.service
 ```
 update WorkingDirectory and set the path to your config file
 ```
@@ -42,10 +42,10 @@ Description=NVIDIA Fan Control Service
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/sudo /usr/local/bin/nvidia_fan_control
+ExecStart=/usr/bin/sudo /usr/local/bin/nvidia-fan-control
 WorkingDirectory=/path/to/your/config
-StandardOutput=file:/var/log/nvidia_fan_control.log
-StandardError=file:/var/log/nvidia_fan_control_error.log
+StandardOutput=journal
+StandardError=journal
 Restart=always
 User=root
 Group=root
@@ -56,12 +56,12 @@ WantedBy=multi-user.target
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable nvidia_fan_control.service
-sudo systemctl start nvidia_fan_control.service
-sudo systemctl status nvidia_fan_control.service
+sudo systemctl enable nvidia-fan-control.service
+sudo systemctl start nvidia-fan-control.service
+sudo systemctl status nvidia-fan-control.service
 ```
 
 ### Check Logs
 ```bash
-sudo tail -f /var/log/nvidia_fan_control.log
+sudo journalctl -u nvidia-fan-control.service -f
 ```

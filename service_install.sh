@@ -3,10 +3,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ ! -f "$SCRIPT_DIR/nvidia_fan_control" ]; then
-    echo "==> Building nvidia_fan_control binary..."
+if [ ! -f "$SCRIPT_DIR/nvidia-fan-control" ]; then
+    echo "==> Building nvidia-fan-control binary..."
     cd "$SCRIPT_DIR"
-    go build -o nvidia_fan_control .
+    go build -o nvidia-fan-control .
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
@@ -14,9 +14,9 @@ if [ "$(id -u)" -ne 0 ]; then
     exec sudo "$0" "$@"
 fi
 
-echo "==> Installing binary to /usr/local/bin/nvidia_fan_control..."
-cp "$SCRIPT_DIR/nvidia_fan_control" /usr/local/bin/nvidia_fan_control
-chmod 755 /usr/local/bin/nvidia_fan_control
+echo "==> Installing binary to /usr/local/bin/nvidia-fan-control..."
+cp "$SCRIPT_DIR/nvidia-fan-control" /usr/local/bin/nvidia-fan-control
+chmod 755 /usr/local/bin/nvidia-fan-control
 
 echo "==> Creating config directory /etc/nvidia-fan-control/..."
 mkdir -p /etc/nvidia-fan-control

@@ -90,15 +90,10 @@ func getFanSpeedForTemperature(temp, prevSpeed int, ranges []TemperatureRange) i
 	return currentRange.FanSpeed
 }
 
-func setupLogging(logFilePath string) (*os.File, error) {
-	logFile, err := os.OpenFile(logFilePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	if err != nil {
-		return nil, fmt.Errorf("failed to open log file %s: %w", logFilePath, err)
-	}
-	log.SetOutput(logFile)
+func setupLogging() {
+	log.SetOutput(os.Stderr)
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
-	log.Println("INFO: Logging setup complete.")
-	return logFile, nil
+	log.Println("INFO: Logging setup complete (journald).")
 }
 
 func loadConfiguration(configPath string) (Config, error) {
@@ -410,12 +405,7 @@ func runMonitoringLoop(config Config, count int, fanCounts []int, prevFanSpeeds 
 }
 
 func run() int {
-	logFile, err := setupLogging("/var/log/nvidia_fan_control.log")
-	if err != nil {
-		log.Printf("FATAL: %v", err)
-		return 1
-	}
-	defer logFile.Close()
+	setupLogging()
 
 	config, err := loadConfiguration("config.json")
 	if err != nil {
