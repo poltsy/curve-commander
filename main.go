@@ -912,8 +912,8 @@ func runMonitoringLoop(config Config, count int, fanCounts []int, prevFanSpeeds 
 const usageText = `usage: nvidia-fan-control [--list-gpus]
 
   (no flags)   run the daemon; reads config.json from the working directory
-  --list-gpus  print each GPU's device index, name, fan count, temperature
-               and supported power-limit range, then exit.
+  --list-gpus  print each GPU's device index, name, UUID, fan count,
+               temperature and supported power-limit range, then exit.
   -h, --help   show this help`
 
 // resolveCommand maps CLI arguments to what run() should do. Unknown arguments
@@ -974,6 +974,12 @@ func printGPUSummary(idx int) {
 		name = fmt.Sprintf("<unknown: %s>", nvml.ErrorString(ret))
 	}
 	fmt.Printf("GPU %d: %s\n", idx, name)
+
+	if uuid, ret := device.GetUUID(); ret == nvml.SUCCESS {
+		fmt.Printf("  uuid:        %s\n", uuid)
+	} else {
+		fmt.Printf("  uuid:        unavailable (%s)\n", nvml.ErrorString(ret))
+	}
 
 	fanCount, ret := nvml.DeviceGetNumFans(device)
 	switch {
