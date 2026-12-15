@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -504,6 +505,36 @@ func TestLoadConfiguration_NegativeTimeToUpdate(t *testing.T) {
 
 	if config.TimeToUpdate != 5 {
 		t.Errorf("TimeToUpdate = %d, want 5 (default)", config.TimeToUpdate)
+	}
+}
+
+func TestLoadConfiguration_MinFanSpeedClamped(t *testing.T) {
+	tests := []struct {
+		name string
+		set  int
+		want int
+	}{
+		{"negative clamps to 0", -30, 0},
+		{"above 100 clamps to 100", 140, 100},
+		{"in range untouched", 45, 45},
+		{"unset defaults to 0", 0, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			content := fmt.Sprintf(`{
+				"min_fan_speed": %d,
+				"temperature_ranges": [
+					{"max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
+				]
+			}`, tt.set)
+			config, err := loadConfiguration(createTempConfig(t, content))
+			if err != nil {
+				t.Fatalf("loadConfiguration failed: %v", err)
+			}
+			if config.MinFanSpeed != tt.want {
+				t.Errorf("MinFanSpeed = %d, want %d", config.MinFanSpeed, tt.want)
+			}
+		})
 	}
 }
 

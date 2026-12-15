@@ -51,6 +51,13 @@ type Config struct {
 	PowerLimits   []PowerLimitConfig `json:"power_limits,omitempty"`
 	Ramp          bool               `json:"ramp"`
 	Curve         bool               `json:"curve"`
+	// MinFanSpeed is the lowest fan speed percentage the daemon commands
+	// (applies to step, ramp and curve modes alike). Many GPUs have a stall
+	// point below which the fans do not spin at all; commanding anything under
+	// it lets the GPU heat until it is exceeded and the fans kick back in,
+	// cycling forever. Set this to the stall point to keep fans spinning.
+	// 0 disables the floor (default).
+	MinFanSpeed int `json:"min_fan_speed"`
 	// FloorTemperature is the lowest temperature the daemon manages. Below
 	// it, fan policy is left at driver/firmware control (AUTO) and the
 	// daemon only watches the temperature; at or above it, normal range
@@ -270,6 +277,16 @@ func loadConfiguration(configPath string) (Config, error) {
 	if config.MinHoldTime < 0 {
 		log.Printf("WARN: min_hold_time (%d) is negative, clamping to 0 (hold disabled).", config.MinHoldTime)
 		config.MinHoldTime = 0
+	}
+
+	if config.MinFanSpeed < 0 || config.MinFanSpeed > 100 {
+		log.Printf("WARN: min_fan_speed (%d) is outside 0-100, clamping.", config.MinFanSpeed)
+		if config.MinFanSpeed < 0 {
+			config.MinFanSpeed = 0
+		}
+		if config.MinFanSpeed > 100 {
+			config.MinFanSpeed = 100
+		}
 	}
 
 	if config.Ramp && config.Curve {
@@ -843,6 +860,9 @@ func processDevices(config Config, count int, fanCounts []int, prevFanSpeeds [][
 				newFanSpeed = rampSpeedForTemperature(tempInt, config.TemperatureRanges)
 			default:
 				newFanSpeed = getFanSpeedForTemperature(tempInt, prevFanSpeeds[i][fanIdx], config.TemperatureRanges)
+			}
+			if newFanSpeed < config.MinFanSpeed {
+				newFanSpeed = config.MinFanSpeed
 			}
 			newFanSpeed = hold.resolve(i, fanIdx, prevFanSpeeds[i][fanIdx], newFanSpeed, time.Now())
 
