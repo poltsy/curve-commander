@@ -61,7 +61,7 @@ go build -o nvidia-fan-control
 sudo ./service_install.sh
 ```
 
-The installer builds the binary (if needed), installs it to `/usr/local/bin/nvidia-fan-control`, and places the config template in `/etc/nvidia-fan-control/config.json` if one does not exist.
+The installer builds the binary (if needed), installs it to `/usr/local/bin/nvidia-fan-control`, and places the config template in `/etc/nvidia-fan-control/config.yaml` if one does not exist.
 
 If the config did not exist before install the service is deliberately *not* started: the shipped config is only a generic template, review and edit it before starting the service (or just re-run the installer once the config is tuned; it then enables and starts it).
 
@@ -80,7 +80,7 @@ Stops and removes the service, the unit, and the binary.
 | File | Location |
 |------|----------|
 | Binary | `/usr/local/bin/nvidia-fan-control` |
-| Config | `/etc/nvidia-fan-control/config.json` |
+| Config | `/etc/nvidia-fan-control/config.yaml` |
 | systemd unit | `/etc/systemd/system/nvidia-fan-control.service` |
 
 1. **Build the binary:**
@@ -91,10 +91,10 @@ Stops and removes the service, the unit, and the binary.
    ```bash
    sudo install -Dm755 nvidia-fan-control /usr/local/bin/nvidia-fan-control
    ```
-3. **Install the config:** The daemon reads `config.json` from its working directory, see [Configuration](#configuration) for the available fields:
+3. **Install the config:** The daemon reads `config.yaml` from its working directory, see [Configuration](#configuration) for the available fields:
    ```bash
    sudo mkdir -p /etc/nvidia-fan-control
-   sudo install -m644 config.json /etc/nvidia-fan-control/config.json
+   sudo install -m644 config.yaml /etc/nvidia-fan-control/config.yaml
    ```
 4. **Install the systemd unit:** 
    ```bash
@@ -137,6 +137,8 @@ Stops and removes the service, the unit, and the binary.
 
 Older config files may still carry a `min_temperature` key; it is silently ignored as the lower bounds are derived from `max_temperature` alone.
 
+> **YAML gotcha:** integers with a leading zero are parsed as octal, so `min_fan_speed: 010` means 8, not 10.
+
 ### Power Limit Object
 | Field | Type | Description |
 |-------|------|-------------|
@@ -145,28 +147,37 @@ Older config files may still carry a `min_temperature` key; it is silently ignor
 
 > **Tip:** Find your GPU(s) with `nvidia-fan-control --list-gpus` or by checking each card in nvidia-settings.
 
-### Sample `config.json`:
+### Sample `config.yaml`:
 
-```json
-{
-    "time_to_update": 5,
-    "min_hold_time": 0,
-    "ramp": false,
-    "curve": false,
-    "floor_temperature": 0,
-    "temperature_ranges": [
-      { "max_temperature": 40, "fan_speed": 30, "hysteresis": 3 },
-      { "max_temperature": 60, "fan_speed": 40, "hysteresis": 3 },
-      { "max_temperature": 80, "fan_speed": 70, "hysteresis": 3 },
-      { "max_temperature": 100,"fan_speed": 100,"hysteresis": 3 }
-    ],
-    "critical_temp": 95,
-    "kill_processes": false,
-    "power_limits": [
-      { "gpu_index": 0, "limit_w": 250 },
-      { "gpu_index": 1, "limit_w": 300 }
-    ]
-}
+```yaml
+time_to_update: 5
+min_hold_time: 0
+ramp: false
+curve: false
+floor_temperature: 0
+
+temperature_ranges:
+  - max_temperature: 40
+    fan_speed: 30
+    hysteresis: 3
+  - max_temperature: 60
+    fan_speed: 40
+    hysteresis: 3
+  - max_temperature: 80
+    fan_speed: 70
+    hysteresis: 3
+  - max_temperature: 100
+    fan_speed: 100
+    hysteresis: 3
+
+critical_temp: 95
+kill_processes: false
+
+power_limits:
+  - gpu_index: 0
+    limit_w: 250
+  - gpu_index: 1
+    limit_w: 300
 ```
 > **Note (ramp/curve modes):** each `fan_speed` is an anchor at the lower bound, and the speed interpolates between, so the configured value is only commanded exactly at the boundary temperature. The first range's speed is only seen at or below its lower bound (0 °C by default), so at idle you'll read interpolated values above it.
 >

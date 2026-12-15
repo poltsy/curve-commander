@@ -1,0 +1,31 @@
+time_to_update: 5
+min_hold_time: 0
+ramp: false
+curve: false
+min_fan_speed: 0
+floor_temperature: 0
+
+# floor_temperature is the start of the first range, rest of the
+# lower bounds are the max of the previous range, no gaps
+temperature_ranges:
+  - max_temperature: 40
+    fan_speed: 30
+    hysteresis: 3
+  - max_temperature: 60
+    fan_speed: 40
+    hysteresis: 3
+  - max_temperature: 80
+    fan_speed: 70
+    hysteresis: 3
+  - max_temperature: 100
+    fan_speed: 100
+    hysteresis: 3
+
+critical_temp: 88
+kill_processes: false
+
+power_limits:
+  - gpu_index: 0
+    limit_w: 250
+  - gpu_index: 1
+    limit_w: 300

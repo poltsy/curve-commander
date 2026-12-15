@@ -320,14 +320,14 @@ func TestGetFanSpeedForTemperature_DuplicateFanSpeed(t *testing.T) {
 
 func TestLoadConfig_ValidFile(t *testing.T) {
 	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.json")
+	configPath := filepath.Join(tmpDir, "config.yaml")
 
-	content := `{
-		"time_to_update": 10,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 50, "fan_speed": 30, "hysteresis": 5}
-		]
-	}`
+	content := `time_to_update: 10
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 50
+    fan_speed: 30
+    hysteresis: 5`
 
 	err := os.WriteFile(configPath, []byte(content), 0644)
 	if err != nil {
@@ -353,78 +353,119 @@ func TestLoadConfig_ValidFile(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_YAMLSpecifics(t *testing.T) {
+	// Behaviors specific to YAML that the config format now has; pinned so a
+	// future parser swap can't change them silently.
+	t.Run("duplicate keys are rejected", func(t *testing.T) {
+		// encoding/json silently kept the last duplicate; yaml.v3 errors instead.
+		if _, err := loadConfig(createTempConfig(t, "time_to_update: 5\ntime_to_update: 9\n")); err == nil {
+			t.Error("expected error for duplicate keys, got nil")
+		}
+	})
+
+	t.Run("YAML 1.1 style booleans work", func(t *testing.T) {
+		for _, v := range []string{"yes", "Yes", "on", "ON", "True", "TRUE"} {
+			content := fmt.Sprintf("kill_processes: %s\ntemperature_ranges:\n  - max_temperature: 100\n    fan_speed: 50\n    hysteresis: 3", v)
+			config, err := loadConfiguration(createTempConfig(t, content))
+			if err != nil {
+				t.Fatalf("kill_processes: %s: loadConfiguration failed: %v", v, err)
+			}
+			if !config.KillProcesses {
+				t.Errorf("kill_processes: %s did not parse as true", v)
+			}
+		}
+	})
+
+	t.Run("anchors and aliases expand", func(t *testing.T) {
+		// The per-GPU config scheme plans to offer DRY via plain YAML anchors.
+		content := `time_to_update: 5
+default_ranges: &ranges
+  - max_temperature: 40
+    fan_speed: 30
+    hysteresis: 3
+  - max_temperature: 100
+    fan_speed: 100
+    hysteresis: 3
+temperature_ranges: *ranges
+`
+		config, err := loadConfiguration(createTempConfig(t, content))
+		if err != nil {
+			t.Fatalf("loadConfiguration failed: %v", err)
+		}
+		if len(config.TemperatureRanges) != 2 || config.TemperatureRanges[1].MaxTemperature != 100 {
+			t.Errorf("alias did not expand into temperature_ranges: %+v", config.TemperatureRanges)
+		}
+	})
+}
+
 func TestLoadConfig_MissingFile(t *testing.T) {
-	_, err := loadConfig("/nonexistent/path/config.json")
+	_, err := loadConfig("/nonexistent/path/config.yaml")
 	if err == nil {
 		t.Error("Expected error for missing file, got nil")
 	}
 }
 
-func TestLoadConfig_InvalidJSON(t *testing.T) {
+func TestLoadConfig_InvalidYAML(t *testing.T) {
 	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.json")
+	configPath := filepath.Join(tmpDir, "config.yaml")
 
-	err := os.WriteFile(configPath, []byte("{ invalid json }"), 0644)
+	// "a: b: c" is a YAML syntax error: mapping values are not allowed in this context.
+	err := os.WriteFile(configPath, []byte("time_to_update: 5: 6"), 0644)
 	if err != nil {
 		t.Fatalf("Failed to write test config: %v", err)
 	}
 
 	_, err = loadConfig(configPath)
 	if err == nil {
-		t.Error("Expected error for invalid JSON, got nil")
+		t.Error("Expected error for invalid YAML, got nil")
 	}
 }
 
-func TestLoadConfig_EmptyFile(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.json")
+func TestLoadConfig_EmptyDocument(t *testing.T) {
+	// An empty file and "{}" are both valid, empty YAML documents: the config
+	// loads with zero values (loadConfiguration then rejects what it must).
+	for _, content := range []string{"", "{}"} {
+		tmpDir := t.TempDir()
+		configPath := filepath.Join(tmpDir, "config.yaml")
 
-	err := os.WriteFile(configPath, []byte(""), 0644)
-	if err != nil {
-		t.Fatalf("Failed to write test config: %v", err)
-	}
+		err := os.WriteFile(configPath, []byte(content), 0644)
+		if err != nil {
+			t.Fatalf("Failed to write test config: %v", err)
+		}
 
-	_, err = loadConfig(configPath)
-	if err == nil {
-		t.Error("Expected error for empty file, got nil")
-	}
-}
+		config, err := loadConfig(configPath)
+		if err != nil {
+			t.Fatalf("loadConfig failed: %v", err)
+		}
 
-func TestLoadConfig_EmptyJSON(t *testing.T) {
-	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.json")
+		if config.TimeToUpdate != 0 {
+			t.Errorf("TimeToUpdate = %d, want 0", config.TimeToUpdate)
+		}
 
-	err := os.WriteFile(configPath, []byte("{}"), 0644)
-	if err != nil {
-		t.Fatalf("Failed to write test config: %v", err)
-	}
-
-	config, err := loadConfig(configPath)
-	if err != nil {
-		t.Fatalf("loadConfig failed: %v", err)
-	}
-
-	if config.TimeToUpdate != 0 {
-		t.Errorf("TimeToUpdate = %d, want 0", config.TimeToUpdate)
-	}
-
-	if len(config.TemperatureRanges) != 0 {
-		t.Errorf("TemperatureRanges length = %d, want 0", len(config.TemperatureRanges))
+		if len(config.TemperatureRanges) != 0 {
+			t.Errorf("TemperatureRanges length = %d, want 0", len(config.TemperatureRanges))
+		}
 	}
 }
 
 func TestLoadConfig_MultipleRanges(t *testing.T) {
 	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.json")
+	configPath := filepath.Join(tmpDir, "config.yaml")
 
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis": 3},
-			{"min_temperature": 40, "max_temperature": 60, "fan_speed": 50, "hysteresis": 3},
-			{"min_temperature": 60, "max_temperature": 100, "fan_speed": 100, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 40
+    fan_speed: 30
+    hysteresis: 3
+  - min_temperature: 40
+    max_temperature: 60
+    fan_speed: 50
+    hysteresis: 3
+  - min_temperature: 60
+    max_temperature: 100
+    fan_speed: 100
+    hysteresis: 3`
 
 	err := os.WriteFile(configPath, []byte(content), 0644)
 	if err != nil {
@@ -443,7 +484,7 @@ func TestLoadConfig_MultipleRanges(t *testing.T) {
 
 func createTempConfig(t *testing.T, content string) string {
 	tmpDir := t.TempDir()
-	configPath := filepath.Join(tmpDir, "config.json")
+	configPath := filepath.Join(tmpDir, "config.yaml")
 	err := os.WriteFile(configPath, []byte(content), 0644)
 	if err != nil {
 		t.Fatalf("Failed to write test config: %v", err)
@@ -452,12 +493,12 @@ func createTempConfig(t *testing.T, content string) string {
 }
 
 func TestLoadConfiguration_ValidConfig(t *testing.T) {
-	content := `{
-		"time_to_update": 10,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 10
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -471,12 +512,12 @@ func TestLoadConfiguration_ValidConfig(t *testing.T) {
 }
 
 func TestLoadConfiguration_ZeroTimeToUpdate(t *testing.T) {
-	content := `{
-		"time_to_update": 0,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 0
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -490,12 +531,12 @@ func TestLoadConfiguration_ZeroTimeToUpdate(t *testing.T) {
 }
 
 func TestLoadConfiguration_NegativeTimeToUpdate(t *testing.T) {
-	content := `{
-		"time_to_update": -10,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: -10
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -521,12 +562,11 @@ func TestLoadConfiguration_MinFanSpeedClamped(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			content := fmt.Sprintf(`{
-				"min_fan_speed": %d,
-				"temperature_ranges": [
-					{"max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-				]
-			}`, tt.set)
+			content := fmt.Sprintf(`min_fan_speed: %d
+temperature_ranges:
+  - max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`, tt.set)
 			config, err := loadConfiguration(createTempConfig(t, content))
 			if err != nil {
 				t.Fatalf("loadConfiguration failed: %v", err)
@@ -539,20 +579,20 @@ func TestLoadConfiguration_MinFanSpeedClamped(t *testing.T) {
 }
 
 func TestLoadConfiguration_MissingFile(t *testing.T) {
-	_, err := loadConfiguration("/nonexistent/config.json")
+	_, err := loadConfiguration("/nonexistent/config.yaml")
 	if err == nil {
 		t.Error("Expected error for missing file, got nil")
 	}
 }
 
 func TestLoadConfiguration_CriticalTempSet(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		],
-		"critical_temp": 95
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3
+critical_temp: 95`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -566,12 +606,12 @@ func TestLoadConfiguration_CriticalTempSet(t *testing.T) {
 }
 
 func TestLoadConfiguration_CriticalTempDefault(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -585,13 +625,13 @@ func TestLoadConfiguration_CriticalTempDefault(t *testing.T) {
 }
 
 func TestLoadConfiguration_CriticalTempZero(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		],
-		"critical_temp": 0
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3
+critical_temp: 0`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -605,13 +645,13 @@ func TestLoadConfiguration_CriticalTempZero(t *testing.T) {
 }
 
 func TestLoadConfiguration_CriticalTempNegative(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		],
-		"critical_temp": -50
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3
+critical_temp: -50`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -660,10 +700,8 @@ func TestDefaultCriticalTempSane(t *testing.T) {
 }
 
 func TestLoadConfiguration_EmptyRanges(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": []
-	}`
+	content := `time_to_update: 5
+temperature_ranges: []`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -675,13 +713,14 @@ func TestLoadConfiguration_EmptyRanges(t *testing.T) {
 func TestLoadConfiguration_DecreasingMaxTemperature(t *testing.T) {
 	// Range bounds are derived from max_temperature alone, so a decreasing
 	// max_temperature is the only "inverted range" left to reject.
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"max_temperature": 40, "fan_speed": 50, "hysteresis": 3},
-			{"max_temperature": 30, "fan_speed": 70, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - max_temperature: 40
+    fan_speed: 50
+    hysteresis: 3
+  - max_temperature: 30
+    fan_speed: 70
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -691,12 +730,12 @@ func TestLoadConfiguration_DecreasingMaxTemperature(t *testing.T) {
 }
 
 func TestLoadConfiguration_FanSpeedAbove100(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 150, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 150
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -706,12 +745,12 @@ func TestLoadConfiguration_FanSpeedAbove100(t *testing.T) {
 }
 
 func TestLoadConfiguration_NegativeFanSpeed(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": -10, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: -10
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -721,12 +760,12 @@ func TestLoadConfiguration_NegativeFanSpeed(t *testing.T) {
 }
 
 func TestLoadConfiguration_NegativeHysteresis(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": -5}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: -5`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -739,13 +778,16 @@ func TestLoadConfiguration_MinTemperatureIsIgnored(t *testing.T) {
 	// Old configs may carry min_temperature; it must be ignored and the lower
 	// bounds derived instead: first range starts at 0 °C, each later one
 	// where the previous ends.
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 999, "max_temperature": 40, "fan_speed": 30, "hysteresis": 3},
-			{"min_temperature": 50, "max_temperature": 100, "fan_speed": 70, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 999
+    max_temperature: 40
+    fan_speed: 30
+    hysteresis: 3
+  - min_temperature: 50
+    max_temperature: 100
+    fan_speed: 70
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -761,16 +803,17 @@ func TestLoadConfiguration_MinTemperatureIsIgnored(t *testing.T) {
 }
 
 func TestLoadConfiguration_ValidPowerLimits(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		],
-		"power_limits": [
-			{"gpu_index": 0, "limit_w": 250},
-			{"gpu_index": 1, "limit_w": 300}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3
+power_limits:
+  - gpu_index: 0
+    limit_w: 250
+  - gpu_index: 1
+    limit_w: 300`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -790,15 +833,15 @@ func TestLoadConfiguration_ValidPowerLimits(t *testing.T) {
 }
 
 func TestLoadConfiguration_PowerLimitZeroW(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		],
-		"power_limits": [
-			{"gpu_index": 0, "limit_w": 0}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3
+power_limits:
+  - gpu_index: 0
+    limit_w: 0`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -808,15 +851,15 @@ func TestLoadConfiguration_PowerLimitZeroW(t *testing.T) {
 }
 
 func TestLoadConfiguration_PowerLimitNegativeW(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		],
-		"power_limits": [
-			{"gpu_index": 0, "limit_w": -100}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3
+power_limits:
+  - gpu_index: 0
+    limit_w: -100`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -826,15 +869,15 @@ func TestLoadConfiguration_PowerLimitNegativeW(t *testing.T) {
 }
 
 func TestLoadConfiguration_PowerLimitNegativeGPUIndex(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		],
-		"power_limits": [
-			{"gpu_index": -1, "limit_w": 250}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3
+power_limits:
+  - gpu_index: -1
+    limit_w: 250`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -907,13 +950,17 @@ func TestGetFanSpeedForTemperature_ExplicitZeroOverridesFallback(t *testing.T) {
 }
 
 func TestLoadConfiguration_AsymmetricHysteresisFields(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis_up": 2, "hysteresis_down": 0},
-			{"min_temperature": 40, "max_temperature": 100, "fan_speed": 70, "hysteresis": 4}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 40
+    fan_speed: 30
+    hysteresis_up: 2
+    hysteresis_down: 0
+  - min_temperature: 40
+    max_temperature: 100
+    fan_speed: 70
+    hysteresis: 4`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -947,13 +994,15 @@ func TestLoadConfiguration_AsymmetricHysteresisFields(t *testing.T) {
 }
 
 func TestLoadConfiguration_NegativeHysteresisUp(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis_up": -1},
-			{"min_temperature": 40, "max_temperature": 100, "fan_speed": 70}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 40
+    fan_speed: 30
+    hysteresis_up: -1
+  - min_temperature: 40
+    max_temperature: 100
+    fan_speed: 70`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -963,13 +1012,15 @@ func TestLoadConfiguration_NegativeHysteresisUp(t *testing.T) {
 }
 
 func TestLoadConfiguration_NegativeHysteresisDown(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis_down": -1},
-			{"min_temperature": 40, "max_temperature": 100, "fan_speed": 70}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 40
+    fan_speed: 30
+    hysteresis_down: -1
+  - min_temperature: 40
+    max_temperature: 100
+    fan_speed: 70`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -1142,12 +1193,12 @@ func TestHysteresisHoldInteraction(t *testing.T) {
 }
 
 func TestLoadConfiguration_MinHoldTimeDefault(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -1160,13 +1211,13 @@ func TestLoadConfiguration_MinHoldTimeDefault(t *testing.T) {
 }
 
 func TestLoadConfiguration_MinHoldTimeSet(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"min_hold_time": 120,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+min_hold_time: 120
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -1226,12 +1277,12 @@ func TestRetryNVMLInit_GivesUpAfterTimeout(t *testing.T) {
 }
 
 func TestLoadConfiguration_KillProcessesDefault(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -1244,13 +1295,13 @@ func TestLoadConfiguration_KillProcessesDefault(t *testing.T) {
 }
 
 func TestLoadConfiguration_KillProcessesOptIn(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		],
-		"kill_processes": true
-	}`
+	content := `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3
+kill_processes: true`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -1316,13 +1367,13 @@ func TestLogDeduper_CapClearsTable(t *testing.T) {
 }
 
 func TestLoadConfiguration_MinHoldTimeNegative(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"min_hold_time": -10,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+min_hold_time: -10
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -1461,13 +1512,18 @@ func TestCurveSpeedForTemperature_EmptyRanges(t *testing.T) {
 }
 
 func TestLoadConfiguration_FloorTemperature(t *testing.T) {
-	rangesJSON := `"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis": 3},
-			{"min_temperature": 0, "max_temperature": 60, "fan_speed": 40, "hysteresis": 3}
-		]`
+	rangesYAML := `temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 40
+    fan_speed: 30
+    hysteresis: 3
+  - min_temperature: 0
+    max_temperature: 60
+    fan_speed: 40
+    hysteresis: 3`
 
 	t.Run("defaults to 0", func(t *testing.T) {
-		config, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, "+rangesJSON+"}"))
+		config, err := loadConfiguration(createTempConfig(t, "time_to_update: 5\n"+rangesYAML))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
@@ -1480,7 +1536,7 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 	})
 
 	t.Run("valid floor becomes the first range's lower bound", func(t *testing.T) {
-		config, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"floor_temperature\": 30, "+rangesJSON+"}"))
+		config, err := loadConfiguration(createTempConfig(t, "time_to_update: 5\nfloor_temperature: 30\n"+rangesYAML))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
@@ -1496,7 +1552,7 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 	})
 
 	t.Run("negative floor clamps to 0", func(t *testing.T) {
-		config, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"floor_temperature\": -10, "+rangesJSON+"}"))
+		config, err := loadConfiguration(createTempConfig(t, "time_to_update: 5\nfloor_temperature: -10\n"+rangesYAML))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
@@ -1506,7 +1562,7 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 	})
 
 	t.Run("floor above the first range's max clamps to it and consumes the first range", func(t *testing.T) {
-		config, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"floor_temperature\": 200, "+rangesJSON+"}"))
+		config, err := loadConfiguration(createTempConfig(t, "time_to_update: 5\nfloor_temperature: 200\n"+rangesYAML))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
@@ -1521,14 +1577,19 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 }
 
 func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
-	rangesJSON := `"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 40, "fan_speed": 30, "hysteresis": 3},
-			{"min_temperature": 0, "max_temperature": 60, "fan_speed": 40, "hysteresis": 3}
-		]`
+	rangesYAML := `temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 40
+    fan_speed: 30
+    hysteresis: 3
+  - min_temperature: 0
+    max_temperature: 60
+    fan_speed: 40
+    hysteresis: 3`
 
 	t.Run("healthy config logs no warnings", func(t *testing.T) {
 		out := captureLogOutput(t, func() {
-			if _, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"critical_temp\": 88, "+rangesJSON+"}")); err != nil {
+			if _, err := loadConfiguration(createTempConfig(t, "time_to_update: 5\ncritical_temp: 88\n"+rangesYAML)); err != nil {
 				t.Fatalf("loadConfiguration failed: %v", err)
 			}
 		})
@@ -1539,7 +1600,7 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 
 	t.Run("critical at or below the first range's max warns that later ranges are unreachable", func(t *testing.T) {
 		out := captureLogOutput(t, func() {
-			if _, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"critical_temp\": 30, "+rangesJSON+"}")); err != nil {
+			if _, err := loadConfiguration(createTempConfig(t, "time_to_update: 5\ncritical_temp: 30\n"+rangesYAML)); err != nil {
 				t.Fatalf("loadConfiguration failed: %v", err)
 			}
 		})
@@ -1552,7 +1613,7 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 		// floor 50 stays as configured (below the first range's max 60);
 		// critical 30 sits below the floor, so nothing is ever manually commanded.
 		out := captureLogOutput(t, func() {
-			if _, err := loadConfiguration(createTempConfig(t, "{\"time_to_update\": 5, \"critical_temp\": 30, \"floor_temperature\": 50, "+rangesJSON+"}")); err != nil {
+			if _, err := loadConfiguration(createTempConfig(t, "time_to_update: 5\ncritical_temp: 30\nfloor_temperature: 50\n"+rangesYAML)); err != nil {
 				t.Fatalf("loadConfiguration failed: %v", err)
 			}
 		})
@@ -1563,13 +1624,13 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 }
 
 func TestLoadConfiguration_CurveField(t *testing.T) {
-	content := `{
-		"time_to_update": 5,
-		"curve": true,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`
+	content := `time_to_update: 5
+curve: true
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -1581,12 +1642,12 @@ func TestLoadConfiguration_CurveField(t *testing.T) {
 	}
 
 	// Omitted means step mode (the default).
-	configPath = createTempConfig(t, `{
-		"time_to_update": 5,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`)
+	configPath = createTempConfig(t, `time_to_update: 5
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`)
 	config, err = loadConfiguration(configPath)
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
@@ -1597,13 +1658,13 @@ func TestLoadConfiguration_CurveField(t *testing.T) {
 }
 
 func TestLoadConfiguration_RampField(t *testing.T) {
-	configPath := createTempConfig(t, `{
-		"time_to_update": 5,
-		"ramp": true,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`)
+	configPath := createTempConfig(t, `time_to_update: 5
+ramp: true
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`)
 	config, err := loadConfiguration(configPath)
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
@@ -1617,14 +1678,14 @@ func TestLoadConfiguration_RampField(t *testing.T) {
 }
 
 func TestLoadConfiguration_RampAndCurveMutuallyExclusive(t *testing.T) {
-	configPath := createTempConfig(t, `{
-		"time_to_update": 5,
-		"ramp": true,
-		"curve": true,
-		"temperature_ranges": [
-			{"min_temperature": 0, "max_temperature": 100, "fan_speed": 50, "hysteresis": 3}
-		]
-	}`)
+	configPath := createTempConfig(t, `time_to_update: 5
+ramp: true
+curve: true
+temperature_ranges:
+  - min_temperature: 0
+    max_temperature: 100
+    fan_speed: 50
+    hysteresis: 3`)
 	if _, err := loadConfiguration(configPath); err == nil {
 		t.Error("loadConfiguration accepted ramp and curve together, want error")
 	}

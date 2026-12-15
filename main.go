@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -31,58 +31,58 @@ const (
 )
 
 type PowerLimitConfig struct {
-	GPUIndex int `json:"gpu_index"`
-	LimitW   int `json:"limit_w"` // unit: watts (NVML APIs take milliwatts)
+	GPUIndex int `yaml:"gpu_index"`
+	LimitW   int `yaml:"limit_w"` // unit: watts (NVML APIs take milliwatts)
 }
 
 type Config struct {
-	TimeToUpdate      int                `json:"time_to_update"`
-	MinHoldTime       int                `json:"min_hold_time"`
-	TemperatureRanges []TemperatureRange `json:"temperature_ranges"`
-	CriticalTemp      int                `json:"critical_temp,omitempty"`
+	TimeToUpdate      int                `yaml:"time_to_update"`
+	MinHoldTime       int                `yaml:"min_hold_time"`
+	TemperatureRanges []TemperatureRange `yaml:"temperature_ranges"`
+	CriticalTemp      int                `yaml:"critical_temp"`
 	// ShutdownTemp is the lowest hardware shutdown threshold NVML reported
 	// (0 = unsupported), a temperature reading above it is rejected as a
 	// glitch. Set by reconcileCriticalTemp at startup.
-	ShutdownTemp int `json:"-"`
+	ShutdownTemp int `yaml:"-"`
 	// KillProcesses opts into terminating GPU processes during emergency
 	// cooling. Off by default: killing processes can take down a desktop
 	// session, so it must be asked for explicitly.
-	KillProcesses bool               `json:"kill_processes"`
-	PowerLimits   []PowerLimitConfig `json:"power_limits,omitempty"`
-	Ramp          bool               `json:"ramp"`
-	Curve         bool               `json:"curve"`
+	KillProcesses bool               `yaml:"kill_processes"`
+	PowerLimits   []PowerLimitConfig `yaml:"power_limits"`
+	Ramp          bool               `yaml:"ramp"`
+	Curve         bool               `yaml:"curve"`
 	// MinFanSpeed is the lowest fan speed percentage the daemon commands
 	// (applies to step, ramp and curve modes alike). Many GPUs have a stall
 	// point below which the fans do not spin at all; commanding anything under
 	// it lets the GPU heat until it is exceeded and the fans kick back in,
 	// cycling forever. Set this to the stall point to keep fans spinning.
 	// 0 disables the floor (default).
-	MinFanSpeed int `json:"min_fan_speed"`
+	MinFanSpeed int `yaml:"min_fan_speed"`
 	// FloorTemperature is the lowest temperature the daemon manages. Below
 	// it, fan policy is left at driver/firmware control (AUTO) and the
 	// daemon only watches the temperature; at or above it, normal range
 	// logic (step or curve) takes over. Defaults to 0, which disables the
 	// feature: NVML cannot report sub-zero temperatures, so nothing would
 	// ever fall below a 0 °C floor.
-	FloorTemperature int `json:"floor_temperature"`
+	FloorTemperature int `yaml:"floor_temperature"`
 }
 
 type TemperatureRange struct {
-	// MinTemperature is derived during validation, never read from JSON:
+	// MinTemperature is derived during validation, never read from YAML:
 	// ranges are contiguous by construction (the first starts at
 	// floor_temperature, each later one where the previous ends), so configs only need
 	// max_temperature. Older configs may still carry min_temperature;
-	// encoding/json ignores it.
-	MinTemperature int `json:"-"`
-	MaxTemperature int `json:"max_temperature"`
-	FanSpeed       int `json:"fan_speed"`
-	Hysteresis     int `json:"hysteresis"`
+	// yaml.v3 ignores unknown keys.
+	MinTemperature int `yaml:"-"`
+	MaxTemperature int `yaml:"max_temperature"`
+	FanSpeed       int `yaml:"fan_speed"`
+	Hysteresis     int `yaml:"hysteresis"`
 	// HysteresisUp/HysteresisDown optionally override Hysteresis per
 	// direction. A nil pointer means "unset" and falls back to Hysteresis;
 	// an explicit value (including 0) is honored, so one direction can switch
 	// immediately even while the other keeps a deadband.
-	HysteresisUp   *int `json:"hysteresis_up,omitempty"`
-	HysteresisDown *int `json:"hysteresis_down,omitempty"`
+	HysteresisUp   *int `yaml:"hysteresis_up"`
+	HysteresisDown *int `yaml:"hysteresis_down"`
 }
 
 func (r TemperatureRange) hysteresisUp() int {
@@ -105,7 +105,7 @@ func loadConfig(file string) (Config, error) {
 	if err != nil {
 		return config, err
 	}
-	err = json.Unmarshal(data, &config)
+	err = yaml.Unmarshal(data, &config)
 	return config, err
 }
 
@@ -911,7 +911,7 @@ func runMonitoringLoop(config Config, count int, fanCounts []int, prevFanSpeeds 
 
 const usageText = `usage: nvidia-fan-control [--list-gpus]
 
-  (no flags)   run the daemon; reads config.json from the working directory
+  (no flags)   run the daemon; reads config.yaml from the working directory
   --list-gpus  print each GPU's device index, name, UUID, fan count,
                temperature and supported power-limit range, then exit.
   -h, --help   show this help`
@@ -1031,7 +1031,7 @@ func run() int {
 
 	setupLogging()
 
-	config, err := loadConfiguration("config.json")
+	config, err := loadConfiguration("config.yaml")
 	if err != nil {
 		log.Printf("FATAL: %v", err)
 		return 1

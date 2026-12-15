@@ -19,7 +19,7 @@ Options:
 
 Layout:
   Binary:   /usr/local/bin/nvidia-fan-control
-  Config:   /etc/nvidia-fan-control/config.json
+  Config:   /etc/nvidia-fan-control/config.yaml
   Unit:     /etc/systemd/system/nvidia-fan-control.service
 EOF
 }
@@ -97,7 +97,7 @@ uninstall() {
     # Config is never removed: it holds your tuned fan curves.
     if [[ -d "$config_dir" ]]; then
         echo ""
-        echo "Config was NOT removed: $config_dir/config.json"
+        echo "Config was NOT removed: $config_dir/config.yaml"
         echo "Delete it manually if you really want it gone."
     fi
     echo "Uninstall complete."
@@ -117,12 +117,12 @@ install -Dm755 "$SCRIPT_DIR/nvidia-fan-control" /usr/local/bin/nvidia-fan-contro
 
 echo "==> Creating config directory /etc/nvidia-fan-control/..."
 mkdir -p /etc/nvidia-fan-control
-if [[ ! -f /etc/nvidia-fan-control/config.json ]]; then
-    install -m644 "$SCRIPT_DIR/config.json" /etc/nvidia-fan-control/config.json
+if [[ ! -f /etc/nvidia-fan-control/config.yaml ]]; then
+    install -m644 "$SCRIPT_DIR/config.yaml" /etc/nvidia-fan-control/config.yaml
     FRESH_CONFIG=1
-    echo "    config.json installed."
+    echo "    config.yaml installed."
 else
-    echo "    config.json already exists, skipping to avoid overwriting."
+    echo "    config.yaml already exists, skipping to avoid overwriting."
 fi
 
 echo "==> Installing systemd service..."
@@ -135,7 +135,7 @@ if [[ "$FRESH_CONFIG" -eq 1 ]]; then
     echo ""
     echo "First install: the service is NOT started yet."
     echo "  1. Review and edit the config to match your GPU:"
-    echo "         /etc/nvidia-fan-control/config.json"
+    echo "         /etc/nvidia-fan-control/config.yaml"
     echo "     (every option is documented in the README's Configuration section)"
     echo "  2. Start it when you're happy with it:"
     echo "         systemctl enable --now nvidia-fan-control.service"
