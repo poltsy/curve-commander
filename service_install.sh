@@ -10,8 +10,9 @@ Usage: sudo ./service_install.sh [--uninstall]
 Builds and installs the nvidia-fan-control binary, config, and systemd
 service.
 
-If no existing config is found, the service is deliberately NOT started:
-the shipped config is only a generic template, review and edit it first.
+If no existing config is found, a template config is generated from this
+system's GPUs (--write-config) and the service is deliberately NOT started:
+review and edit it first.
 
 Options:
   --uninstall      Remove the installation. Config files are NEVER removed.
@@ -118,9 +119,17 @@ install -Dm755 "$SCRIPT_DIR/nvidia-fan-control" /usr/local/bin/nvidia-fan-contro
 echo "==> Creating config directory /etc/nvidia-fan-control/..."
 mkdir -p /etc/nvidia-fan-control
 if [[ ! -f /etc/nvidia-fan-control/config.yaml ]]; then
-    install -m644 "$SCRIPT_DIR/config.yaml" /etc/nvidia-fan-control/config.yaml
+    # Generate the config from the running system: UUIDs filled in, sane
+    # defaults for everything else. Logs go to stderr, YAML to stdout.
+    # A failed redirect still leaves an empty file behind, which later
+    # installs would mistake for an existing config, so clean it up.
+    if ! /usr/local/bin/nvidia-fan-control --write-config > /etc/nvidia-fan-control/config.yaml; then
+        rm -f /etc/nvidia-fan-control/config.yaml
+        echo "Failed to generate config.yaml (see errors above)." >&2
+        exit 1
+    fi
     FRESH_CONFIG=1
-    echo "    config.yaml installed."
+    echo "    config.yaml generated from this system's GPUs."
 else
     echo "    config.yaml already exists, skipping to avoid overwriting."
 fi
@@ -134,7 +143,7 @@ systemctl daemon-reload
 if [[ "$FRESH_CONFIG" -eq 1 ]]; then
     echo ""
     echo "First install: the service is NOT started yet."
-    echo "  1. Review and edit the config to match your GPU:"
+    echo "  1. Review and edit the config (UUIDs are filled in, tune the rest):"
     echo "         /etc/nvidia-fan-control/config.yaml"
     echo "     (every option is documented in the README's Configuration section)"
     echo "  2. Start it when you're happy with it:"

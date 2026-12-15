@@ -20,7 +20,7 @@ A lightweight Linux utility for monitoring GPU temperatures and dynamically cont
 
 ### Prerequisites
 
-- **Go 1.20 or newer**: install via your distro:
+- **Go 1.21 or newer**: install via your distro:
 
   ```bash
   # Debian/Ubuntu
@@ -60,9 +60,9 @@ go build -o nvidia-fan-control
 sudo ./service_install.sh
 ```
 
-The installer builds the binary (if needed), installs it to `/usr/local/bin/nvidia-fan-control`, and places the config template in `/etc/nvidia-fan-control/config.yaml` if one does not exist.
+The installer builds the binary (if needed), installs it to `/usr/local/bin/nvidia-fan-control`, and generates the config (`nvidia-fan-control --write-config`, UUIDs filled in from this system) at `/etc/nvidia-fan-control/config.yaml` if one does not exist.
 
-If the config did not exist before install the service is deliberately *not* started: the shipped config is only a generic template, review and edit it before starting the service (or just re-run the installer once the config is tuned; it then enables and starts it).
+If the config did not exist before install the service is deliberately *not* started: the generated config only has UUIDs filled in, review and edit it before starting the service (or just re-run the installer once the config is tuned; it then enables and starts it).
 
 ### Uninstalling
 
@@ -93,7 +93,7 @@ Stops and removes the service, the unit, and the binary.
 3. **Install the config:** The daemon reads `config.yaml` from its working directory, see [Configuration](#configuration) for the available fields:
    ```bash
    sudo mkdir -p /etc/nvidia-fan-control
-   sudo install -m644 config.yaml /etc/nvidia-fan-control/config.yaml
+   sudo nvidia-fan-control --write-config > /etc/nvidia-fan-control/config.yaml
    ```
 4. **Install the systemd unit:** 
    ```bash
@@ -113,7 +113,7 @@ Stops and removes the service, the unit, and the binary.
 
 Everything except `time_to_update` is set **per GPU**: the `gpus:` list must contain one entry per card, matched by its NVML UUID. GPUs that are not listed are left unmanaged.
 
-Find your cards' UUIDs with `nvidia-fan-control --list-gpus` and paste them into the config.
+Use `nvidia-fan-control --write-config > config.yaml` (also `-w`), to generate a complete config with one entry per detected GPU, UUIDs already filled in.
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|

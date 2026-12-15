@@ -14,6 +14,37 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 )
 
+// The --write-config template is hand-written YAML: this guards that it stays
+// a config the daemon actually accepts (parsing + validation + defaults).
+func TestWriteConfigTemplateRoundTrip(t *testing.T) {
+	text := renderConfigTemplate([]string{"GPU-test-01", "GPU-test-02"})
+
+	// Every detected GPU must appear, exactly once, as a real entry.
+	if got := strings.Count(text, "uuid: GPU-test-01"); got != 1 {
+		t.Fatalf("template contains %d entries for the first UUID, want 1", got)
+	}
+	if !strings.Contains(text, "uuid: GPU-test-02") {
+		t.Fatal("template is missing the second UUID entry")
+	}
+
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(configPath, []byte(text), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("rendered template failed to load: %v\n%s", err, text)
+	}
+	if config.TimeToUpdate != 5 || len(config.GPUs) != 2 || len(config.GPUs[0].TemperatureRanges) != 4 {
+		t.Fatalf("unexpected template config: %+v", config)
+	}
+	// The commented-out hysteresis overrides must default to inheriting the
+	// plain hysteresis, not to nil-broken behavior.
+	if got := config.GPUs[0].TemperatureRanges[0].hysteresisUp(); got != 3 {
+		t.Fatalf("hysteresisUp() = %d, want 3", got)
+	}
+}
+
 func TestResolveCommand(t *testing.T) {
 	tests := []struct {
 		name string
@@ -23,6 +54,8 @@ func TestResolveCommand(t *testing.T) {
 		{"no args runs the daemon", nil, "daemon"},
 		{"empty args runs the daemon", []string{}, "daemon"},
 		{"--list-gpus", []string{"--list-gpus"}, "list-gpus"},
+		{"-w", []string{"-w"}, "write-config"},
+		{"--write-config", []string{"--write-config"}, "write-config"},
 		{"-h", []string{"-h"}, "help"},
 		{"--help", []string{"--help"}, "help"},
 		{"misspelled flag is rejected", []string{"--list-gpus2"}, "unknown"},
