@@ -3,47 +3,153 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ ! -f "$SCRIPT_DIR/nvidia-fan-control" ]; then
-    echo "==> Building nvidia-fan-control binary..."
-    cd "$SCRIPT_DIR"
-    go build -o nvidia-fan-control .
+usage() {
+    cat <<'EOF'
+Usage: sudo ./service_install.sh [--uninstall]
+
+Builds and installs the nvidia-fan-control binary, config, and systemd
+service.
+
+If no existing config is found, the service is deliberately NOT started:
+the shipped config is only a generic template, review and edit it first.
+
+Options:
+  --uninstall      Remove the installation. Config files are NEVER removed.
+  -h, --help       Show this help.
+
+Layout:
+  Binary:   /usr/local/bin/nvidia-fan-control
+  Config:   /etc/nvidia-fan-control/config.json
+  Unit:     /etc/systemd/system/nvidia-fan-control.service
+EOF
+}
+
+UNINSTALL=0
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --uninstall)
+            UNINSTALL=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo "error: unknown option: $1" >&2
+            usage >&2
+            exit 1
+            ;;
+    esac
+done
+
+# --- build -------------------------------------------------------------------
+
+# Build if the binary is missing or any source/module file is newer than it,
+# so re-running the installer after editing code never installs a stale binary.
+if [[ "$UNINSTALL" -eq 0 ]]; then
+    if [ ! -f "$SCRIPT_DIR/nvidia-fan-control" ] || \
+       find "$SCRIPT_DIR" -maxdepth 1 \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) \
+           -newer "$SCRIPT_DIR/nvidia-fan-control" -print -quit | grep -q .; then
+        echo "==> Building nvidia-fan-control binary..."
+        cd "$SCRIPT_DIR"
+        go build -o nvidia-fan-control .
+    fi
 fi
 
-if [ "$(id -u)" -ne 0 ]; then
-    echo "==> Re-running as root..."
-    exec sudo "$0" "$@"
+# --- root check ------------------------------------------------------------------
+
+if [[ "$(id -u)" -ne 0 ]]; then
+    echo "==> Re-running as root (sudo)..."
+    exec sudo -- "$0" "$@"
 fi
+
+# --- uninstall --------------------------------------------------------------------
+
+uninstall() {
+    local unit="/etc/systemd/system/nvidia-fan-control.service"
+    local binary="/usr/local/bin/nvidia-fan-control"
+    local legacy_binary="/usr/local/bin/nvidia_fan_control"
+    local config_dir="/etc/nvidia-fan-control"
+
+    # Older iterations of this installer used an underscored binary name;
+    # check for it too so upgrading away from one cleans up fully.
+    local found=0
+    if [[ -e "$unit" || -e "$binary" || -e "$legacy_binary" ]]; then found=1; fi
+
+    echo "==> Checking what is installed..."
+    [[ -e "$unit" ]] && echo "    unit:     $unit"
+    [[ -e "$binary" ]] && echo "    binary:   $binary"
+    [[ -e "$legacy_binary" ]] && echo "    legacy binary: $legacy_binary (from an older install)"
+    if [[ "$found" -eq 0 ]]; then
+        echo "==> Nothing to uninstall."
+        return 0
+    fi
+
+    echo "==> Stopping and removing the service..."
+    systemctl disable --now nvidia-fan-control.service 2>/dev/null || true
+    rm -f "$unit" "$legacy_binary"
+    rm -f "$binary"
+    systemctl daemon-reload
+    echo "    installation removed."
+
+    # Config is never removed: it holds your tuned fan curves.
+    if [[ -d "$config_dir" ]]; then
+        echo ""
+        echo "Config was NOT removed: $config_dir/config.json"
+        echo "Delete it manually if you really want it gone."
+    fi
+    echo "Uninstall complete."
+}
+
+# --- install ----------------------------------------------------------------------
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+    uninstall
+    exit 0
+fi
+
+FRESH_CONFIG=0
 
 echo "==> Installing binary to /usr/local/bin/nvidia-fan-control..."
-cp "$SCRIPT_DIR/nvidia-fan-control" /usr/local/bin/nvidia-fan-control
-chmod 755 /usr/local/bin/nvidia-fan-control
+install -Dm755 "$SCRIPT_DIR/nvidia-fan-control" /usr/local/bin/nvidia-fan-control
 
 echo "==> Creating config directory /etc/nvidia-fan-control/..."
 mkdir -p /etc/nvidia-fan-control
-
-echo "==> Installing config file..."
-if [ ! -f /etc/nvidia-fan-control/config.json ]; then
-    cp "$SCRIPT_DIR/config.json" /etc/nvidia-fan-control/config.json
-    chmod 644 /etc/nvidia-fan-control/config.json
+if [[ ! -f /etc/nvidia-fan-control/config.json ]]; then
+    install -m644 "$SCRIPT_DIR/config.json" /etc/nvidia-fan-control/config.json
+    FRESH_CONFIG=1
     echo "    config.json installed."
 else
     echo "    config.json already exists, skipping to avoid overwriting."
 fi
 
 echo "==> Installing systemd service..."
-cp "$SCRIPT_DIR/nvidia-fan-control.service" /etc/systemd/system/nvidia-fan-control.service
-chmod 644 /etc/systemd/system/nvidia-fan-control.service
+install -m644 "$SCRIPT_DIR/nvidia-fan-control.service" /etc/systemd/system/nvidia-fan-control.service
 
 echo "==> Reloading systemd daemon..."
 systemctl daemon-reload
 
-echo "==> Enabling and starting nvidia-fan-control service..."
-systemctl enable nvidia-fan-control
-systemctl restart nvidia-fan-control
-
-echo ""
-echo "==> Service status:"
-systemctl status nvidia-fan-control --no-pager
-
-echo ""
-echo "Done. View logs with: journalctl -u nvidia-fan-control -f"
+if [[ "$FRESH_CONFIG" -eq 1 ]]; then
+    echo ""
+    echo "First install: the service is NOT started yet."
+    echo "  1. Review and edit the config to match your GPU:"
+    echo "         /etc/nvidia-fan-control/config.json"
+    echo "     (every option is documented in the README's Configuration section)"
+    echo "  2. Start it when you're happy with it:"
+    echo "         systemctl enable --now nvidia-fan-control.service"
+    echo "     (or just run sudo ./service_install.sh again, it will then start the service)"
+    echo "  3. Watch it work:"
+    echo "         journalctl -u nvidia-fan-control.service -f"
+else
+    echo "==> Enabling and starting nvidia-fan-control service..."
+    systemctl enable --now nvidia-fan-control.service
+    echo ""
+    echo "==> Service status:"
+    # `systemctl status` exits non-zero for a failed/inactive unit; the
+    # install itself succeeded, so don't let that turn into a script failure.
+    systemctl status nvidia-fan-control.service --no-pager || true
+    echo ""
+    echo "Done. View logs with: journalctl -u nvidia-fan-control.service -f"
+fi
