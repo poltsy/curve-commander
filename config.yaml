@@ -1,13 +1,7 @@
 time_to_update: 5
-min_hold_time: 0
-ramp: false
-curve: false
-min_fan_speed: 0
-floor_temperature: 0
 
-# floor_temperature is the start of the first range, rest of the
-# lower bounds are the max of the previous range, no gaps
-temperature_ranges:
+# Each GPU can instead define its own temperature_ranges inline.
+default_ranges: &ranges
   - max_temperature: 40
     fan_speed: 30
     hysteresis: 3
@@ -21,11 +15,29 @@ temperature_ranges:
     fan_speed: 100
     hysteresis: 3
 
-critical_temp: 88
-kill_processes: false
-
-power_limits:
-  - gpu_index: 0
-    limit_w: 250
-  - gpu_index: 1
-    limit_w: 300
+# Only GPUs listed here (matched by UUID) are ever managed. GPUs not listed
+# are left entirely to the driver
+gpus:
+  - uuid: GPU-REPLACE-ME01...
+    floor_temperature: 0
+    critical_temp: 88
+    kill_processes: false
+    limit_power: 0          # 0 = leave the power limit alone; negative values are rejected
+    ramp: false
+    curve: false
+    min_fan_speed: 0
+    min_hold_time: 0
+    temperature_ranges: *ranges
+  - uuid: GPU-REPLACE-ME02...
+    critical_temp: 90
+    kill_processes: false
+    limit_power: 300
+    min_fan_speed: 30
+    temperature_ranges:
+      - max_temperature: 50
+        fan_speed: 20
+        hysteresis_up: 2
+        hysteresis_down: 5
+      - max_temperature: 100
+        fan_speed: 100
+        hysteresis: 3
