@@ -1,4 +1,5 @@
 update-ms: 1000
+sensor-samples: 1
 
 # Each GPU can instead define its own temperature-ranges inline.
 default-ranges: &ranges

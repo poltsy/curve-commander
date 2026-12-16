@@ -8,7 +8,7 @@ A lightweight Linux utility for monitoring GPU temperatures and dynamically cont
 - [Build](#build)
 - [Installation](#installation)
 - [Configuration](#configuration)
-  - [Temperature Range Object](#temperature-range-object)
+  - [Inside temperature range object](#inside-temperature-range-object)
   - [Listing GPUs (`--list-gpus`)](#listing-gpus---list-gpus)
   - [Passively cooled / fanless GPUs](#passively-cooled--fanless-gpus)
 
@@ -44,7 +44,7 @@ A lightweight Linux utility for monitoring GPU temperatures and dynamically cont
 
   Keep `CGO_ENABLED=1` (the default on Linux); `CGO_ENABLED=0` will fail to build.
 
-The first build downloads `github.com/NVIDIA/go-nvml` from the module proxy, so network access (or a warm module cache) is needed once.
+The first build downloads the two module dependencies, `github.com/NVIDIA/go-nvml` and `gopkg.in/yaml.v3`, from the module proxy, so network access (or a warm module cache) is needed once.
 
 ### Building
 
@@ -60,9 +60,9 @@ go build -o nvidia-fan-control
 sudo ./service_install.sh
 ```
 
-The installer builds the binary (if needed), installs it to `/usr/local/bin/nvidia-fan-control`, and generates the config (`nvidia-fan-control --write-config`, UUIDs filled in from this system) at `/etc/nvidia-fan-control/config.yaml` if one does not exist.
+The installer builds the binary (if needed), installs it, and generates the config if one does not exist.
 
-If the config did not exist before install the service is deliberately *not* started: the generated config only has UUIDs filled in, review and edit it before starting the service (or just re-run the installer once the config is tuned; it then enables and starts it).
+The service is deliberately *not* started after installing the config template: review and edit it before starting the service, or just re-run the installer once the config is tuned.
 
 ### Uninstalling
 
@@ -70,9 +70,9 @@ If the config did not exist before install the service is deliberately *not* sta
 sudo ./service_install.sh --uninstall
 ```
 
-Stops and removes the service, the unit, and the binary.
+Stops and removes the service, the unit and the binary files.
 
-**Config files are never removed!** delete it manually if you really want it gone.
+**Config files are never removed!** delete manually when you want it gone.
 
 ### Manual installation
 
@@ -84,13 +84,13 @@ Stops and removes the service, the unit, and the binary.
 
 1. **Build the binary:**
    ```bash
-   go build -o nvidia-fan-control .
+   go build -o nvidia-fan-control
    ```
 2. **Install the binary:**
    ```bash
    sudo install -Dm755 nvidia-fan-control /usr/local/bin/nvidia-fan-control
    ```
-3. **Install the config:** The daemon reads `config.yaml` from its working directory, see [Configuration](#configuration) for the available fields:
+3. **Generate the config file:** see [Configuration](#configuration) for the available fields:
    ```bash
    sudo mkdir -p /etc/nvidia-fan-control
    sudo nvidia-fan-control --write-config > /etc/nvidia-fan-control/config.yaml
@@ -111,36 +111,35 @@ Stops and removes the service, the unit, and the binary.
 
 ### Fields
 
-Everything except `update-ms` is set **per GPU**: the `gpus:` list must contain one entry per card, matched by its NVML UUID. GPUs that are not listed are left unmanaged.
-
 Use `nvidia-fan-control --write-config > config.yaml` (also `-w`), to generate a complete config with one entry per detected GPU, UUIDs already filled in.
 
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `update-ms` | int | No (1000) | Daemon-wide: milliseconds between temperature checks. Values ≤ 0 are warned about and replaced with the default. |
-
-Each entry of the top-level `gpus:` list:
+### Set daemon-wide
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `uuid` | string | Yes | The card's NVML UUID (from `--list-gpus`). Must be non-empty and unique within the config. Only GPUs whose UUID matches an entry are ever managed. |
-| `min-hold-s` | int | No | Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, so a workload whose temperature keeps swinging holds the higher speed instead of ramping up and down. Negative values are rejected and set to 0. |
-| `temperature-ranges` | array of objects | Yes | Ordered ranges that map GPU temp to fan speed %. Each `max-temperature` must be greater than the previous range's. Lower bounds are derived, not configured: the first range covers everything below the second range's max, and each later range starts where the previous one ends. |
-| `floor-temperature` | int | No (0) | Lowest temperature the daemon manages. Below it, fan control is left to the driver/firmware (AUTO policy) and the daemon only watches the temperature; at or above it, normal range logic applies identically in step, ramp and curve mode. Setting it above the first range's `max-temperature` is clamped (with a warning) to that max, which consumes the first range entirely. Negative values clamp to 0. At the default 0 the feature is inert: NVML cannot report sub-zero temperatures. If it ends up at or above `critical-temp`, the control band is empty: the daemon applies configured power limits, then exits cleanly unless `kill-processes` is enabled, in which case it keeps running to terminate GPU processes at `critical-temp`. |
+| `update-ms` | int | No (1000) | Milliseconds between temperature checks. Values ≤ 0 are warned about and replaced with the default. |
+| `sensor-samples` | int | No (1) | How many temperature readings to average within each `update-ms` window, sampled evenly across it to smooth sensor noise. 1 = no smoothing. Negative setting is warned about and replaced with 1; sampling is limited to 100Hz. |
+
+### Set for each GPU
+
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `uuid` | string | **Yes** | The NVML UUID (see `--list-gpus`). Must be non-empty and unique within the config. Only GPUs whose UUID matches an entry are managed. |
+| `min-hold-s` | int | No | Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, preventing flapping inside the window. Negative values are rejected and set to 0. |
 | `ramp` | bool | No (false) | Ramped control: fan speed interpolates in a straight lines between the ranges' lower-bound anchors. Speed is a function of temperature => `hysteresis` unused. Mutually exclusive with `curve`. |
 | `curve` | bool | No (false) | True curve: each segment is eased with a smoothstep S-curve, slower near each anchor, fastest mid-segment. Speed is a function of temperature => `hysteresis` unused. Mutually exclusive with `ramp`. |
-| `min-fan-speed` | int | No (0) | Lowest fan speed % the daemon will ever command, in any mode. Setting to whatever % your GPU cuts off/starts at prevents fans from stopping, ignoring any configured ranges |
-| `critical-temp` | int | No (88) | Temperature at which emergency cooling kicks in and fans go to 100 % (and running processes are terminated if `kill-processes` is enabled). Values ≤ 0 fall back to the default. When the driver exposes hardware thermal thresholds via NVML, `critical-temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold. Set this explicitly for your card. |
-| `kill-processes` | bool | No (false) | When a GPU reaches `critical-temp`, terminate all compute and graphics processes using it, in addition to pinning fans to 100 %. Off by default, because killing processes can take down a desktop session. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. |
-| `limit-power` | int | No | Maximum power draw for this card in **watts** (e.g., 250 = 250 W). Values outside the device's supported range are clamped automatically. Omit, set to 0, or leave the GPU out of `gpus:` to skip power management for it. Negative values are rejected. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts. |
+| `limit-power` | int | No | Maximum power draw for this card in **watts**. Values outside the device's supported range are clamped automatically. Omit or set to 0 to leave at default. Negative values are rejected. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts. |
+| `floor-temperature` | int | No (0) | Lowest temperature the daemon manages. Below it, fan control is set to auto (driver/firmware policy), and the daemon only watches the temperature. Setting it above the first range's `max-temperature` is clamped (with a warning) to that max, which consumes the first range entirely. Negative values clamp to 0. At the default 0 the feature is inert: NVML cannot report sub-zero temperatures. If set equal to or above `critical-temp`, the ranges are unreachable and the firmware controls the fans at all times below `critical-temp`. |
+| `min-fan-speed` | int | No (0) | Lowest fan speed % the daemon will ever command, in any mode. Setting to whatever % your GPU cuts off/starts at prevents fans from stopping, ignoring any configured ranges. **Note: does not prevent `floor-temperature` from handing over control to firmware below the floor.** |
+| `critical-temp` | int | No (88) | Temperature at which fans are set to 100 %. Values ≤ 0 fall back to the default. When the driver exposes hardware thermal thresholds via NVML, `critical-temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold. |
+| `kill-processes` | bool | No (false) | When a GPU reaches `critical-temp`, terminate all compute and graphics processes using it. Off by default. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. **Note: killing processes can take down a desktop session.** |
+| `temperature-ranges` | array of objects | Yes | Ordered ranges that map GPU temp to fan speed %. Each `max-temperature` must be greater than the previous range's. No gaps; lower bound is always the max of the previous range, with `floor-temperature` as the lowest. |
 
-### Temperature Range Object
-
-Per-GPU: `temperature-ranges` is a list inside each `gpus:` entry.
+### In temperature range object
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `max-temperature` | int | Yes | Upper bound (exclusive), ranges are half-open `[min, max)` with the lower bound derived as above. For the last range the upper bound is unbounded: any temperature ≥ its lower bound maps to it. |
+| `max-temperature` | int | Yes | Upper bound (exclusive), ranges are half-open `[min, max)` with the lower bound derived; for the first range the lower bound is `floor-temperature`. For the last range the upper bound is unbounded: any temperature ≥ its lower bound maps to it. |
 | `fan-speed` | int | Yes | Fan speed percentage: 0–100. |
 | `hysteresis` | int | No | Deadband in °C to prevent fan oscillation when temperature hovers at a boundary. Applied to **both** directions unless overridden per direction. |
 | `hysteresis-up` | int | No | Optional per-direction override: deadband in °C applied when temperature **rises** into a hotter range. Set to `0` to make rising transitions immediate regardless of `hysteresis`. Must be ≥ 0. |
@@ -153,7 +152,8 @@ Per-GPU: `temperature-ranges` is a list inside each `gpus:` entry.
 ```yaml
 update-ms: 1000
 
-# DRY via plain YAML anchors: both cards share the same ranges below.
+# DRY via plain YAML anchors: both cards can share these ranges below,
+# or you can define ranges inside each gpu uuid.
 default-ranges: &ranges
   - max-temperature: 40
     fan-speed: 30
@@ -169,31 +169,33 @@ default-ranges: &ranges
     hysteresis: 3
 
 gpus:
-  - uuid: GPU-8f2b1c4d-...
+  - uuid: GPU-8f2b1c4d-REPLACE-ME
     floor-temperature: 0
     critical-temp: 88
     kill-processes: false
     limit-power: 450
-    ramp: false
-    curve: false
-    min-fan-speed: 0
-    min-hold-s: 0
     temperature-ranges: *ranges
-  - uuid: GPU-1a2b3c4d-...
-    critical-temp: 90
-    limit-power: 150
-    temperature-ranges:      # fully independent config
+  - uuid: GPU-1a2b3c4d-REPLACE-ME
+    critical-temp: 86
+    min-fan-speed: 50
+    min-hold-s: 25
+    temperature-ranges:      # independent range config
       - max-temperature: 50
         fan-speed: 20
-        hysteresis: 3
-      - max-temperature: 100
-        fan-speed: 100
-        hysteresis: 3
+      - max-temperature: 80
+        fan-speed: 77
 ```
-> **Note (ramp/curve modes):** each `fan-speed` is an anchor at the lower bound, and the speed interpolates between, so the configured value is only commanded exactly at the boundary temperature. The first range's speed is only seen at or below its lower bound (0 °C by default), so at idle you'll read interpolated values above it.
+> **Note for ramp/curve modes:** each `fan-speed` is an anchor at the lower bound, and the speed interpolates smoothly between. So keep in mind for the first range, the range's speed is only seen at its lower bound (for the first range `floor_temperature` is 0 °C), and you'll always read interpolated values above it.
 >
-> Consecutive ranges with the **same** `fan-speed` can be used to produce a constant plateau spanning both (e.g. `{max: 40, speed: 50}` + `{max: 47, speed: 50}` holds 50 % up to 47 °C).
+> Using consecutive ranges with the **same** `fan-speed` can produce a constant plateau spanning both (e.g. `max: 1 and speed: 50` + `max: 47 and speed: 50` holds 50 % up to 47 °C).
 
+### Listing GPUs (`--list-gpus`)
+
+```
+nvidia-fan-control --list-gpus
+```
+
+Prints each GPU's device index, name, UUID, fan count, current temperature and supported power-limit range, then exits. Use it to find the UUIDs for your `gpus:` entries.
 
 ### Passively cooled / fanless GPUs
 If no GPU on the system exposes controllable fans (e.g. passively cooled cards), the tool degrades to **power-limit-only mode**: configured power limits are applied once (persisting in the driver exactly as they do in fan-control mode), then the process exits successfully with status 0. The shipped systemd unit uses `Restart=on-failure`, so a clean exit is *not* restarted so there is no restart loop. If you write your own unit with `Restart=always`, systemd will keep restarting a fanless system forever; use `Restart=on-failure` instead.

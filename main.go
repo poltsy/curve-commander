@@ -32,8 +32,11 @@ const (
 )
 
 type Config struct {
-	TimeToUpdate int         `yaml:"update-ms"`
-	GPUs         []GPUConfig `yaml:"gpus"`
+	TimeToUpdate int `yaml:"update-ms"`
+	// SensorSamples is how many temperature readings are averaged within one
+	// update-ms window. 0/unset means 1, no smoothing.
+	SensorSamples int         `yaml:"sensor-samples"`
+	GPUs          []GPUConfig `yaml:"gpus"`
 }
 
 // GPUConfig holds every setting for one managed GPU, identified by its NVML
@@ -278,6 +281,15 @@ func loadConfiguration(configPath string) (Config, error) {
 	if config.TimeToUpdate <= 0 {
 		log.Printf("WARN: update-ms (%d) is invalid, defaulting to 1000 milliseconds.", config.TimeToUpdate)
 		config.TimeToUpdate = 1000
+	}
+
+	// 0 (key absent) simply means 1: no smoothing; only a negative value is
+	// a mistake worth warning about.
+	if config.SensorSamples < 1 {
+		if config.SensorSamples < 0 {
+			log.Printf("WARN: sensor-samples (%d) is negative, defaulting to 1.", config.SensorSamples)
+		}
+		config.SensorSamples = 1
 	}
 
 	if len(config.GPUs) == 0 {
@@ -854,10 +866,88 @@ func (t *speedHoldTracker) resolve(deviceIdx, fanIdx, prevSpeed, proposed int, n
 // so the cleanup path must wait for the in-flight cycle to finish.
 var nvmlMu sync.Mutex
 
+// samplingGap is the delay between consecutive samples: the window divided
+// evenly, floored at 10ms because reading faster than that just returns
+// cached driver data (and sensor-samples has no upper bound).
+func samplingGap(windowMs, samples int) time.Duration {
+	gap := time.Duration(windowMs/samples) * time.Millisecond
+	if gap < 10*time.Millisecond {
+		gap = 10 * time.Millisecond
+	}
+	return gap
+}
+
+// sampledTemperature reads the GPU temperature samples times, spaced evenly
+// across the update-ms window, and returns the rounded average of the
+// readings that passed the plausibility check: Readings above the plausible
+// ceiling (implausible by definition: the GPU shuts down before it ever gets
+// that hot) are dropped before averaging, so glitched sample cannot poison
+// the window. The caller is told how many were dropped and skips the cycle
+// when every sample was a glitch. samples is >= 1 (config validation);
+// 1 is a single read with no sleep.
+func sampledTemperature(device nvml.Device, samples, windowMs, shutdownTemp int) (int, int, nvml.Return) {
+	gap := samplingGap(windowMs, samples)
+	sum := 0.0
+	count := 0
+	for n := 0; n < samples; n++ {
+		if n > 0 {
+			time.Sleep(gap)
+		}
+		temp, ret := nvml.DeviceGetTemperature(device, nvml.TEMPERATURE_GPU)
+		if ret != nvml.SUCCESS {
+			return 0, 0, ret
+		}
+		if plausible, _ := plausibleTemperature(int(temp), shutdownTemp); plausible {
+			sum += float64(temp)
+			count++
+		}
+	}
+	if count == 0 {
+		return 0, samples, nvml.SUCCESS
+	}
+	return int(math.Round(sum / float64(count))), samples - count, nvml.SUCCESS
+}
+
 func processDevices(config Config, managedByIndex []int, count int, fanCounts []int, prevFanSpeeds [][]int, hold *speedHoldTracker, floorAuto []bool, forceUpdate bool) {
 	nvmlMu.Lock()
 	defer nvmlMu.Unlock()
 
+	// Sample all GPUs concurrently
+	devices := make([]nvml.Device, count)
+	temps := make([]int, count)
+	sampled := make([]bool, count)
+	var wg sync.WaitGroup
+	for i := 0; i < count; i++ {
+		if managedByIndex[i] < 0 || fanCounts[i] == 0 {
+			continue
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			device, ret := nvml.DeviceGetHandleByIndex(i)
+			if ret != nvml.SUCCESS {
+				dedupedLog.logf("ERROR: Unable to get handle for device %d during update: %v. Skipping cycle for this device.", i, nvml.ErrorString(ret))
+				return
+			}
+			tempInt, dropped, ret := sampledTemperature(device, config.SensorSamples, config.TimeToUpdate, config.GPUs[managedByIndex[i]].ShutdownTemp)
+			if ret != nvml.SUCCESS {
+				dedupedLog.logf("ERROR: Unable to get temperature for device %d: %v. Skipping cycle for this device.", i, nvml.ErrorString(ret))
+				return
+			}
+			if dropped > 0 {
+				dedupedLog.logf("WARN: GPU %d: %d of %d temperature sample(s) above the plausible ceiling were dropped as glitches.", i, dropped, config.SensorSamples)
+			}
+			if dropped == config.SensorSamples {
+				return // every sample was a glitch; the warning above says why
+			}
+			devices[i] = device
+			temps[i] = tempInt
+			sampled[i] = true
+		}(i)
+	}
+	wg.Wait()
+
+	var ret nvml.Return
 	for i := 0; i < count; i++ {
 		// Only GPUs listed in the config by UUID are ever commanded.
 		j := managedByIndex[i]
@@ -865,24 +955,11 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 			continue
 		}
 		g := &config.GPUs[j]
-
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			dedupedLog.logf("ERROR: Unable to get handle for device %d during update: %v. Skipping cycle for this device.", i, nvml.ErrorString(ret))
+		if !sampled[i] {
 			continue
 		}
-
-		temp, ret := nvml.DeviceGetTemperature(device, nvml.TEMPERATURE_GPU)
-		if ret != nvml.SUCCESS {
-			dedupedLog.logf("ERROR: Unable to get temperature for device %d: %v. Skipping cycle for this device.", i, nvml.ErrorString(ret))
-			continue
-		}
-		tempInt := int(temp)
-
-		if plausible, ceiling := plausibleTemperature(tempInt, g.ShutdownTemp); !plausible {
-			dedupedLog.logf("WARN: GPU %d reported %d°C, above the plausible ceiling (%d°C); treated as a glitch and skipped for this cycle.", i, tempInt, ceiling)
-			continue
-		}
+		device := devices[i]
+		tempInt := temps[i]
 
 		if tempInt < g.FloorTemperature {
 			// Below the configured floor the driver/firmware owns the fans;
@@ -1019,6 +1096,9 @@ const configTemplate = `# nvidia-fan-control configuration
 
 # Milliseconds between temperature checks (daemon-wide).
 update-ms: 1000
+# How many temperature readings to average within each update-ms window,
+# sampled evenly across it (daemon-wide). 1 (default) disables smoothing.
+sensor-samples: 1
 
 gpus:
 {{range .UUIDs}}  - uuid: {{.}}
