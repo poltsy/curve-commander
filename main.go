@@ -19,20 +19,20 @@ import (
 
 const (
 	CriticalFanSpeed = 100
-	// firstRangeFloorC is the default floor_temperature: the implicit lower
+	// firstRangeFloorC is the default floor-temperature: the implicit lower
 	// bound of the first temperature range. NVML cannot report sub-zero
 	// temperatures (reads below 0 °C fail with NVML_ERROR_UNKNOWN instead),
 	// so 0 °C is as low as a reading can ever go and, at the default floor,
 	// the first range effectively means "everything colder than the second
-	// range's max_temperature".
+	// range's max-temperature".
 	firstRangeFloorC = 0
-	// defaultCriticalTemp is used when critical_temp is unset. reconcileCriticalTemp
+	// defaultCriticalTemp is used when critical-temp is unset. reconcileCriticalTemp
 	// adjusts this value at startup when the hardware reports thresholds.
 	defaultCriticalTemp = 88
 )
 
 type Config struct {
-	TimeToUpdate int         `yaml:"time_to_update"`
+	TimeToUpdate int         `yaml:"update-ms"`
 	GPUs         []GPUConfig `yaml:"gpus"`
 }
 
@@ -42,9 +42,9 @@ type Config struct {
 // entirely to the driver.
 type GPUConfig struct {
 	UUID              string             `yaml:"uuid"`
-	MinHoldTime       int                `yaml:"min_hold_time"`
-	TemperatureRanges []TemperatureRange `yaml:"temperature_ranges"`
-	CriticalTemp      int                `yaml:"critical_temp"`
+	MinHoldTime       int                `yaml:"min-hold-s"`
+	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges"`
+	CriticalTemp      int                `yaml:"critical-temp"`
 	// ShutdownTemp is the lowest hardware shutdown threshold NVML reported for
 	// this GPU (0 = unsupported), a temperature reading above it is rejected
 	// as a glitch. Set by reconcileCriticalTemp at startup.
@@ -52,10 +52,10 @@ type GPUConfig struct {
 	// KillProcesses opts into terminating GPU processes during emergency
 	// cooling. Off by default: killing processes can take down a desktop
 	// session, so it must be asked for explicitly.
-	KillProcesses bool `yaml:"kill_processes"`
+	KillProcesses bool `yaml:"kill-processes"`
 	// PowerLimitW is the power limit in watts (NVML APIs take milliwatts);
 	// 0 (default) leaves the card's power limit untouched.
-	PowerLimitW int  `yaml:"limit_power"`
+	PowerLimitW int  `yaml:"limit-power"`
 	Ramp        bool `yaml:"ramp"`
 	Curve       bool `yaml:"curve"`
 	// MinFanSpeed is the lowest fan speed percentage the daemon commands
@@ -64,31 +64,31 @@ type GPUConfig struct {
 	// it lets the GPU heat until it is exceeded and the fans kick back in,
 	// cycling forever. Set this to the stall point to keep fans spinning.
 	// 0 disables the floor (default).
-	MinFanSpeed int `yaml:"min_fan_speed"`
+	MinFanSpeed int `yaml:"min-fan-speed"`
 	// FloorTemperature is the lowest temperature the daemon manages. Below
 	// it, fan policy is left at driver/firmware control (AUTO) and the
 	// daemon only watches the temperature; at or above it, normal range
 	// logic (step or curve) takes over. Defaults to 0, which disables the
 	// feature: NVML cannot report sub-zero temperatures, so nothing would
 	// ever fall below a 0 °C floor.
-	FloorTemperature int `yaml:"floor_temperature"`
+	FloorTemperature int `yaml:"floor-temperature"`
 }
 
 type TemperatureRange struct {
 	// MinTemperature is derived during validation, never read from YAML:
 	// ranges are contiguous by construction (the first starts at
-	// floor_temperature, each later one where the previous ends), so configs
-	// only need max_temperature.
+	// floor-temperature, each later one where the previous ends), so configs
+	// only need max-temperature.
 	MinTemperature int `yaml:"-"`
-	MaxTemperature int `yaml:"max_temperature"`
-	FanSpeed       int `yaml:"fan_speed"`
+	MaxTemperature int `yaml:"max-temperature"`
+	FanSpeed       int `yaml:"fan-speed"`
 	Hysteresis     int `yaml:"hysteresis"`
 	// HysteresisUp/HysteresisDown optionally override Hysteresis per
 	// direction. A nil pointer means "unset" and falls back to Hysteresis;
 	// an explicit value (including 0) is honored, so one direction can switch
 	// immediately even while the other keeps a deadband.
-	HysteresisUp   *int `yaml:"hysteresis_up"`
-	HysteresisDown *int `yaml:"hysteresis_down"`
+	HysteresisUp   *int `yaml:"hysteresis-up"`
+	HysteresisDown *int `yaml:"hysteresis-down"`
 }
 
 func (r TemperatureRange) hysteresisUp() int {
@@ -116,7 +116,7 @@ func loadConfig(file string) (Config, error) {
 }
 
 // rampSpeedForTemperature maps temperature to a fan speed by linearly
-// interpolating between the ranges' anchors (lower bound -> fan_speed).
+// interpolating between the ranges' anchors (lower bound -> fan-speed).
 func rampSpeedForTemperature(temp int, ranges []TemperatureRange) int {
 	return easedSpeedForTemperature(temp, ranges, func(frac float64) float64 { return frac })
 }
@@ -266,7 +266,7 @@ func (d *logDeduper) remember(key string) bool {
 }
 
 // dedupedLog is used for messages emitted from loops that repeat: the
-// monitoring loop (every time_to_update seconds) and the startup NVML retry.
+// monitoring loop (every update-ms milliseconds) and the startup NVML retry.
 var dedupedLog = newLogDeduper()
 
 func loadConfiguration(configPath string) (Config, error) {
@@ -276,8 +276,8 @@ func loadConfiguration(configPath string) (Config, error) {
 	}
 
 	if config.TimeToUpdate <= 0 {
-		log.Printf("WARN: time_to_update (%d) is invalid, defaulting to 5 seconds.", config.TimeToUpdate)
-		config.TimeToUpdate = 5
+		log.Printf("WARN: update-ms (%d) is invalid, defaulting to 1000 milliseconds.", config.TimeToUpdate)
+		config.TimeToUpdate = 1000
 	}
 
 	if len(config.GPUs) == 0 {
@@ -312,12 +312,12 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 	prefix := fmt.Sprintf("gpus[%d] (%s)", idx, g.UUID)
 
 	if g.MinHoldTime < 0 {
-		log.Printf("WARN: %s: min_hold_time is negative, clamping to 0 (hold disabled).", prefix)
+		log.Printf("WARN: %s: min-hold-s is negative, clamping to 0 (hold disabled).", prefix)
 		g.MinHoldTime = 0
 	}
 
 	if g.MinFanSpeed < 0 || g.MinFanSpeed > 100 {
-		log.Printf("WARN: %s: min_fan_speed (%d) is outside 0-100, clamping.", prefix, g.MinFanSpeed)
+		log.Printf("WARN: %s: min-fan-speed (%d) is outside 0-100, clamping.", prefix, g.MinFanSpeed)
 		if g.MinFanSpeed < 0 {
 			g.MinFanSpeed = 0
 		}
@@ -331,44 +331,44 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 	}
 
 	if len(g.TemperatureRanges) == 0 {
-		return fmt.Errorf("%s: temperature_ranges must not be empty", prefix)
+		return fmt.Errorf("%s: temperature-ranges must not be empty", prefix)
 	}
 
 	if g.PowerLimitW < 0 {
-		return fmt.Errorf("%s: limit_power (%d) must not be negative (0 leaves the limit untouched)", prefix, g.PowerLimitW)
+		return fmt.Errorf("%s: limit-power (%d) must not be negative (0 leaves the limit untouched)", prefix, g.PowerLimitW)
 	}
 
 	if g.FloorTemperature < 0 {
-		log.Printf("WARN: %s: floor_temperature is negative, clamping to %d.", prefix, firstRangeFloorC)
+		log.Printf("WARN: %s: floor-temperature is negative, clamping to %d.", prefix, firstRangeFloorC)
 		g.FloorTemperature = firstRangeFloorC
 	}
 	if g.FloorTemperature > g.TemperatureRanges[0].MaxTemperature {
-		log.Printf("WARN: %s: floor_temperature exceeds the first range's max_temperature; clamping: the first range is then left entirely to driver/firmware control.", prefix)
+		log.Printf("WARN: %s: floor-temperature exceeds the first range's max-temperature; clamping: the first range is then left entirely to driver/firmware control.", prefix)
 		g.FloorTemperature = g.TemperatureRanges[0].MaxTemperature
 	}
 
 	// Range bounds are derived, not configured: each range starts where the
-	// previous one ends and the first starts at floor_temperature, so configs
-	// only need max_temperature.
+	// previous one ends and the first starts at floor-temperature, so configs
+	// only need max-temperature.
 	floor := g.FloorTemperature
 	for i := range g.TemperatureRanges {
 		r := &g.TemperatureRanges[i]
-		// A floor equal to the first range's max_temperature is allowed and
+		// A floor equal to the first range's max-temperature is allowed and
 		// simply consumes that (now empty) first range.
 		if r.MaxTemperature <= floor && !(i == 0 && r.MaxTemperature == floor) {
-			return fmt.Errorf("%s: range %d: max_temperature (%d) must be greater than %d", prefix, i, r.MaxTemperature, floor)
+			return fmt.Errorf("%s: range %d: max-temperature (%d) must be greater than %d", prefix, i, r.MaxTemperature, floor)
 		}
 		if r.FanSpeed < 0 || r.FanSpeed > 100 {
-			return fmt.Errorf("%s: range %d: fan_speed (%d) must be between 0 and 100", prefix, i, r.FanSpeed)
+			return fmt.Errorf("%s: range %d: fan-speed (%d) must be between 0 and 100", prefix, i, r.FanSpeed)
 		}
 		if r.Hysteresis < 0 {
 			return fmt.Errorf("%s: range %d: hysteresis (%d) must not be negative", prefix, i, r.Hysteresis)
 		}
 		if r.HysteresisUp != nil && *r.HysteresisUp < 0 {
-			return fmt.Errorf("%s: range %d: hysteresis_up (%d) must not be negative", prefix, i, *r.HysteresisUp)
+			return fmt.Errorf("%s: range %d: hysteresis-up (%d) must not be negative", prefix, i, *r.HysteresisUp)
 		}
 		if r.HysteresisDown != nil && *r.HysteresisDown < 0 {
-			return fmt.Errorf("%s: range %d: hysteresis_down (%d) must not be negative", prefix, i, *r.HysteresisDown)
+			return fmt.Errorf("%s: range %d: hysteresis-down (%d) must not be negative", prefix, i, *r.HysteresisDown)
 		}
 		r.MinTemperature = floor
 		floor = r.MaxTemperature
@@ -376,16 +376,16 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 
 	if g.CriticalTemp <= 0 {
 		g.CriticalTemp = defaultCriticalTemp
-		log.Printf("INFO: %s: critical_temp not set, defaulting to %d°C.", prefix, g.CriticalTemp)
+		log.Printf("INFO: %s: critical-temp not set, defaulting to %d°C.", prefix, g.CriticalTemp)
 	}
 
 	// Degenerate-but-valid configurations are warned about, not rejected: the
 	// daemon still runs, it just can never reach the later ranges.
 	if g.CriticalTemp <= g.TemperatureRanges[0].MaxTemperature {
-		log.Printf("WARN: %s: critical_temp (%d°C) is at or below the first range's max_temperature (%d°C): any temperature hot enough for a later range is critical first, so fans run at the first range's speed below critical_temp and 100%% at or above it: later ranges are unreachable.", prefix, g.CriticalTemp, g.TemperatureRanges[0].MaxTemperature)
+		log.Printf("WARN: %s: critical-temp (%d°C) is at or below the first range's max-temperature (%d°C): any temperature hot enough for a later range is critical first, so fans run at the first range's speed below critical-temp and 100%% at or above it: later ranges are unreachable.", prefix, g.CriticalTemp, g.TemperatureRanges[0].MaxTemperature)
 	}
 	if g.FloorTemperature >= g.CriticalTemp {
-		log.Printf("WARN: %s: floor_temperature (%d°C) is at or above critical_temp (%d°C): the daemon never commands a configured speed: firmware control below the floor, emergency 100%% at or above critical_temp.", prefix, g.FloorTemperature, g.CriticalTemp)
+		log.Printf("WARN: %s: floor-temperature (%d°C) is at or above critical-temp (%d°C): the daemon never commands a configured speed: firmware control below the floor, emergency 100%% at or above critical-temp.", prefix, g.FloorTemperature, g.CriticalTemp)
 	}
 
 	return nil
@@ -433,7 +433,7 @@ func reconcileCriticalTemp(config *Config, managedByIndex []int) {
 
 		device, ret := nvml.DeviceGetHandleByIndex(i)
 		if ret != nvml.SUCCESS {
-			log.Printf("WARN: Unable to get handle for GPU %d while reconciling critical_temp: %v", i, nvml.ErrorString(ret))
+			log.Printf("WARN: Unable to get handle for GPU %d while reconciling critical-temp: %v", i, nvml.ErrorString(ret))
 			continue
 		}
 
@@ -455,17 +455,17 @@ func reconcileCriticalTemp(config *Config, managedByIndex []int) {
 		g.ShutdownTemp = worstShutdown
 
 		if worstSlowdown == 0 && worstShutdown == 0 {
-			log.Printf("INFO: GPU %d (%s): NVML reports no hardware thermal thresholds (common on GeForce cards); using critical_temp=%d°C from config.", i, g.UUID, g.CriticalTemp)
+			log.Printf("INFO: GPU %d (%s): NVML reports no hardware thermal thresholds (common on GeForce cards); using critical-temp=%d°C from config.", i, g.UUID, g.CriticalTemp)
 			continue
 		}
 
 		adjusted := clampCriticalTempToHardware(g.CriticalTemp, worstSlowdown, worstShutdown)
 		if adjusted != g.CriticalTemp {
-			log.Printf("WARN: GPU %d (%s): critical_temp %d°C is at or above the hardware shutdown threshold (%d°C); clamped to %d°C so emergency cooling can fire before shutdown.", i, g.UUID, g.CriticalTemp, worstShutdown, adjusted)
+			log.Printf("WARN: GPU %d (%s): critical-temp %d°C is at or above the hardware shutdown threshold (%d°C); clamped to %d°C so emergency cooling can fire before shutdown.", i, g.UUID, g.CriticalTemp, worstShutdown, adjusted)
 			g.CriticalTemp = adjusted
 		}
 		if worstSlowdown > 0 && g.CriticalTemp >= worstSlowdown {
-			log.Printf("WARN: GPU %d (%s): critical_temp (%d°C) is at or above the hardware slowdown threshold (%d°C); the driver may begin thermal throttling before emergency cooling engages. Consider lowering critical_temp.", i, g.UUID, g.CriticalTemp, worstSlowdown)
+			log.Printf("WARN: GPU %d (%s): critical-temp (%d°C) is at or above the hardware slowdown threshold (%d°C); the driver may begin thermal throttling before emergency cooling engages. Consider lowering critical-temp.", i, g.UUID, g.CriticalTemp, worstSlowdown)
 		}
 	}
 }
@@ -705,7 +705,7 @@ const killEscalationGrace = 10 * time.Second
 
 // killAttempts records when each PID was first SIGTERM'd during emergency
 // cooling. killGPUProcesses runs on every monitoring cycle while a GPU stays
-// at or above critical_temp; this map ensures each process is signalled at
+// at or above critical-temp; this map ensures each process is signalled at
 // most twice (SIGTERM, then SIGKILL once the grace period elapses) instead of
 // being re-signalled every cycle. Only accessed from the monitoring loop's
 // goroutine (processDevices -> handleCriticalTemperature -> killGPUProcesses).
@@ -743,7 +743,7 @@ func handleCriticalTemperature(device nvml.Device, deviceIdx int, fanCount int, 
 	if killEnabled {
 		killGPUProcesses(device, deviceIdx)
 	} else {
-		dedupedLog.logf("INFO: kill_processes is disabled; running processes on GPU %d are not terminated.", deviceIdx)
+		dedupedLog.logf("INFO: kill-processes is disabled; running processes on GPU %d are not terminated.", deviceIdx)
 	}
 }
 
@@ -820,7 +820,7 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 
 // speedHoldTracker enforces a minimum hold time on fan speed decreases: once
 // a fan speed is raised, drops are suppressed for at least that GPU's
-// per-device min_hold_time.
+// per-device min-hold-s.
 type speedHoldTracker struct {
 	minHold   []time.Duration // per device index; 0 disables the hold
 	lastRaise [][]time.Time   // [device][fan]; zero value = never raised
@@ -890,7 +890,7 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 			// transition only, not every cycle.
 			if !floorAuto[i] {
 				floorAuto[i] = true
-				dedupedLog.logf("INFO: GPU %d at %d°C is below floor_temperature (%d°C): leaving fan(s) to driver/firmware control.", i, tempInt, g.FloorTemperature)
+				dedupedLog.logf("INFO: GPU %d at %d°C is below floor-temperature (%d°C): leaving fan(s) to driver/firmware control.", i, tempInt, g.FloorTemperature)
 				for fanIdx := 0; fanIdx < fanCounts[i]; fanIdx++ {
 					ret = nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_TEMPERATURE_CONTINOUS_SW)
 					if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
@@ -906,7 +906,7 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 			// last manual speed.
 			floorAuto[i] = false
 			forceUpdate = true
-			dedupedLog.logf("INFO: GPU %d back at or above floor_temperature (%d°C): resuming manual fan control.", i, g.FloorTemperature)
+			dedupedLog.logf("INFO: GPU %d back at or above floor-temperature (%d°C): resuming manual fan control.", i, g.FloorTemperature)
 		}
 
 		if tempInt >= g.CriticalTemp {
@@ -963,7 +963,7 @@ func runMonitoringLoop(config Config, managedByIndex []int, count int, fanCounts
 	floorAuto := make([]bool, count)
 	processDevices(config, managedByIndex, count, fanCounts, prevFanSpeeds, hold, floorAuto, true)
 
-	ticker := time.NewTicker(time.Duration(config.TimeToUpdate) * time.Second)
+	ticker := time.NewTicker(time.Duration(config.TimeToUpdate) * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
@@ -1017,29 +1017,29 @@ const configTemplate = `# nvidia-fan-control configuration
 # Only GPUs listed below, matched by NVML UUID, are ever managed.
 # The UUIDs below were read from the system.
 
-# Seconds between temperature checks (daemon-wide).
-time_to_update: 5
+# Milliseconds between temperature checks (daemon-wide).
+update-ms: 1000
 
 gpus:
 {{range .UUIDs}}  - uuid: {{.}}
     # Lowest temperature the daemon manages. Below it the driver/firmware owns
     # the fans (AUTO policy) and the daemon only watches; at or above it the
-    # temperature_ranges below take over. Default 0, which disables the feature:
+    # temperature-ranges below take over. Default 0, which disables the feature:
     # NVML cannot report sub-zero temperatures, so nothing ever falls below 0.
-    floor_temperature: 0
+    floor-temperature: 0
     # Emergency cooling: at or above this temperature the fans go to 100%. When
     # the driver exposes hardware thermal thresholds (typical on datacenter
     # cards) this is clamped to stay below the shutdown threshold. Default 88.
-    critical_temp: 88
+    critical-temp: 88
     # At emergency temperatures, terminate all compute and graphics processes
     # using this GPU (SIGTERM, then SIGKILL after a 10s grace period) in
     # addition to pinning the fans. Off by default: killing processes can take
     # down a desktop session, so it must be asked for explicitly.
-    kill_processes: false
+    kill-processes: false
     # Power limit in watts (e.g. 250). 0 (default) leaves the card's limit
     # untouched; values outside what the card supports are clamped. Applied once
     # at startup; persists until the next reboot or driver reload.
-    limit_power: 0
+    limit-power: 0
     # Ramped control: fan speed interpolates linearly between the ranges'
     # anchors, so speed is a pure function of temperature (hysteresis unused).
     # Mutually exclusive with curve.
@@ -1051,35 +1051,35 @@ gpus:
     # Lowest fan speed % the daemon will ever command, in any mode. Many GPUs
     # have a stall point below which the fans do not spin at all; setting this
     # to that percentage keeps them spinning. Default 0 (no floor).
-    min_fan_speed: 0
+    min-fan-speed: 0
     # Seconds a raised fan speed is held before the daemon is allowed to lower
     # it again (time-domain damping; increases always apply immediately). 0
     # (default) disables. Complements the temperature-domain hysteresis below.
-    min_hold_time: 0
+    min-hold-s: 0
     # Ordered ranges mapping temperature to fan speed. Ranges are contiguous by
     # construction (each starts where the previous one ends, the first at
-    # floor_temperature), so only max_temperature is needed. The last range is
+    # floor-temperature), so only max-temperature is needed. The last range is
     # unbounded above: any temperature at or above its lower bound maps to it.
-    temperature_ranges:
-      # Everything at or below this temperature runs fans at fan_speed.
-      - max_temperature: 40
-        fan_speed: 30
+    temperature-ranges:
+      # Everything at or below this temperature runs fans at fan-speed.
+      - max-temperature: 40
+        fan-speed: 30
         # Deadband in degrees C, applied in both directions, to stop the fans
         # oscillating while temperature hovers at a boundary. Default 0.
         hysteresis: 3
-      - max_temperature: 60
-        fan_speed: 40
+      - max-temperature: 60
+        fan-speed: 40
         hysteresis: 3
-      - max_temperature: 80
-        fan_speed: 70
+      - max-temperature: 80
+        fan-speed: 70
         hysteresis: 3
-      - max_temperature: 100
-        fan_speed: 100
+      - max-temperature: 100
+        fan-speed: 100
         hysteresis: 3
         # Optional per-direction overrides of hysteresis (default: inherit the
         # value above). Uncomment to use:
-        # hysteresis_up: 3    # deadband when temperature rises into a hotter range
-        # hysteresis_down: 3  # deadband when temperature falls into a cooler range
+        # hysteresis-up: 3    # deadband when temperature rises into a hotter range
+        # hysteresis-down: 3  # deadband when temperature falls into a cooler range
 {{end}}`
 
 // configTemplateTmpl is the parsed configTemplate. Parse errors are a
@@ -1287,7 +1287,7 @@ func run() int {
 
 	applyPowerLimit(config, managedByIndex)
 
-	// min_hold_time is per GPU: build the per-device slice the tracker wants.
+	// min-hold-s is per GPU: build the per-device slice the tracker wants.
 	minHold := make([]int, count)
 	for i, j := range managedByIndex {
 		if j >= 0 {
