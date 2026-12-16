@@ -1,5 +1,8 @@
 [Unit]
 Description=NVIDIA Fan Control - GPU fan speed manager
+# Give up after 3 quick failures
+StartLimitIntervalSec=120
+StartLimitBurst=3
 
 [Service]
 Type=simple
