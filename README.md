@@ -111,7 +111,7 @@ Stops and removes the service, the unit and the binary files.
 
 ### Fields
 
-Use `nvidia-fan-control --write-config > config.yaml` (also `-w`), to generate a complete config with one entry per detected GPU, UUIDs already filled in.
+Use `nvidia-fan-control --write-config > config.yaml` to generate a config with one entry per detected GPU, UUIDs already filled in.
 
 ### Set daemon-wide
 
@@ -126,26 +126,32 @@ Use `nvidia-fan-control --write-config > config.yaml` (also `-w`), to generate a
 |-------|------|----------|-------------|
 | `uuid` | string | **Yes** | The NVML UUID (see `--list-gpus`). Must be non-empty and unique within the config. Only GPUs whose UUID matches an entry are managed. |
 | `min-hold-s` | int | No | Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, preventing flapping inside the window. Negative values are rejected and set to 0. |
-| `ramp` | bool | No (false) | Ramped control: fan speed interpolates in a straight lines between the ranges' lower-bound anchors. Speed is a function of temperature => `hysteresis` unused. Mutually exclusive with `curve`. |
-| `curve` | bool | No (false) | True curve: each segment is eased with a smoothstep S-curve, slower near each anchor, fastest mid-segment. Speed is a function of temperature => `hysteresis` unused. Mutually exclusive with `ramp`. |
+| `curve` | string | No (step) | How fan speed maps across the ranges: `step` (constant per range, `hysteresis` applies), `ramp` (straight lines between the control points), `scurve` (smoothstep S-curve per segment: slower near each control point, fastest mid-segment) or `gcurve` (power curve `frac^gamma` per segment, see `gamma`). In the eased modes each range is a control point at its `max`: the curve passes exactly through (max, fan), flat below the first and above the last point. In `step`, fan is instead the constant speed for the whole band below `max`. Anything but `step` makes speed a pure function of temperature => `hysteresis` unused. Unknown values are rejected. |
+| `gamma` | float | No (2) | `gcurve` exponent only: < 1 front-loads speed (fans respond early, then ease off), > 1 back-loads it (quiet until near the top). Ignored unless `curve: gcurve`. |
 | `limit-power` | int | No | Maximum power draw for this card in **watts**. Values outside the device's supported range are clamped automatically. Omit or set to 0 to leave at default. Negative values are rejected. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts. |
-| `floor-temperature` | int | No (0) | Lowest temperature the daemon manages. Below it, fan control is set to auto (driver/firmware policy), and the daemon only watches the temperature. Setting it above the first range's `max-temperature` is clamped (with a warning) to that max, which consumes the first range entirely. Negative values clamp to 0. At the default 0 the feature is inert: NVML cannot report sub-zero temperatures. If set equal to or above `critical-temp`, the ranges are unreachable and the firmware controls the fans at all times below `critical-temp`. |
+| `floor-temperature` | int | No (0) | Lowest temperature the daemon manages. Below it, fan control is set to auto (driver/firmware policy), and the daemon only watches the temperature. Every range whose `max` the floor meets or exceeds is consumed entirely (with a warning): those temperatures are left to driver/firmware control. A floor above every range's `max` is valid: the daemon never commands a configured speed, firmware owns the fans until `critical-temp` pins them at 100%. Precedence: `critical-temp` overrides the floor's firmware control, the floor overrides any configured ranges. Negative values clamp to 0. At the default 0 the feature is inert: NVML cannot report sub-zero temperatures. If set equal to or above `critical-temp`, the ranges are unreachable and the firmware controls the fans at all times below `critical-temp`. |
 | `min-fan-speed` | int | No (0) | Lowest fan speed % the daemon will ever command, in any mode. Setting to whatever % your GPU cuts off/starts at prevents fans from stopping, ignoring any configured ranges. **Note: does not prevent `floor-temperature` from handing over control to firmware below the floor.** |
 | `critical-temp` | int | No (88) | Temperature at which fans are set to 100 %. Values ≤ 0 fall back to the default. When the driver exposes hardware thermal thresholds via NVML, `critical-temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold. |
 | `kill-processes` | bool | No (false) | When a GPU reaches `critical-temp`, terminate all compute and graphics processes using it. Off by default. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. **Note: killing processes can take down a desktop session.** |
-| `temperature-ranges` | array of objects | Yes | Ordered ranges that map GPU temp to fan speed %. Each `max-temperature` must be greater than the previous range's. No gaps; lower bound is always the max of the previous range, with `floor-temperature` as the lowest. |
+| `temperature-ranges` | array of objects | Yes | Ordered ranges that map GPU temp to fan speed %. Each `max` must be greater than the previous range's. No gaps; lower bound is always the max of the previous range, with `floor-temperature` as the lowest. |
 
 ### In temperature range object
 
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
-| `max-temperature` | int | Yes | Upper bound (exclusive), ranges are half-open `[min, max)` with the lower bound derived; for the first range the lower bound is `floor-temperature`. For the last range the upper bound is unbounded: any temperature ≥ its lower bound maps to it. |
-| `fan-speed` | int | Yes | Fan speed percentage: 0–100. |
+| `max` | int | Yes | Upper bound (exclusive), ranges are half-open `[min, max)` with the lower bound derived; for the first range the lower bound is `floor-temperature`. For the last range the upper bound is unbounded: any temperature ≥ its lower bound maps to it. |
+| `fan` | int | Yes | Fan speed percentage: 0–100. In `step` it is the speed for the whole band `[min, max)`; in the eased modes it is the speed at `max` (a control point the curve passes through). |
 | `hysteresis` | int | No | Deadband in °C to prevent fan oscillation when temperature hovers at a boundary. Applied to **both** directions unless overridden per direction. |
 | `hysteresis-up` | int | No | Optional per-direction override: deadband in °C applied when temperature **rises** into a hotter range. Set to `0` to make rising transitions immediate regardless of `hysteresis`. Must be ≥ 0. |
 | `hysteresis-down` | int | No | Optional per-direction override: deadband in °C applied when temperature **falls** into a cooler range. Set to `0` to make falling transitions immediate regardless of `hysteresis`. Must be ≥ 0. |
 
 > **YAML gotcha:** integers with a leading zero are parsed as octal, so `min-fan-speed: 010` means 8, not 10.
+
+> Using consecutive ranges with the **same** `fan` can produce a constant plateau spanning both (e.g. `max: 1 and speed: 50` + `max: 47 and speed: 50` holds 50 % up to 47 °C).
+
+All curve modes for the same ranges (`max: 30/45/60/75/80`, `fan: 15/30/50/70/80`).
+
+![Fan curve modes](fan-curve-modes.png)
 
 ### Sample `config.yaml`:
 
@@ -155,17 +161,17 @@ update-ms: 1000
 # DRY via plain YAML anchors: both cards can share these ranges below,
 # or you can define ranges inside each gpu uuid.
 default-ranges: &ranges
-  - max-temperature: 40
-    fan-speed: 30
+  - max: 40
+    fan: 30
     hysteresis: 3
-  - max-temperature: 60
-    fan-speed: 40
+  - max: 60
+    fan: 40
     hysteresis: 3
-  - max-temperature: 80
-    fan-speed: 70
+  - max: 80
+    fan: 70
     hysteresis: 3
-  - max-temperature: 100
-    fan-speed: 100
+  - max: 100
+    fan: 100
     hysteresis: 3
 
 gpus:
@@ -180,14 +186,11 @@ gpus:
     min-fan-speed: 50
     min-hold-s: 25
     temperature-ranges:      # independent range config
-      - max-temperature: 50
-        fan-speed: 20
-      - max-temperature: 80
-        fan-speed: 77
+      - max: 50
+        fan: 20
+      - max: 80
+        fan: 77
 ```
-> **Note for ramp/curve modes:** each `fan-speed` is an anchor at the lower bound, and the speed interpolates smoothly between. So keep in mind for the first range, the range's speed is only seen at its lower bound (for the first range `floor_temperature` is 0 °C), and you'll always read interpolated values above it.
->
-> Using consecutive ranges with the **same** `fan-speed` can produce a constant plateau spanning both (e.g. `max: 1 and speed: 50` + `max: 47 and speed: 50` holds 50 % up to 47 °C).
 
 ### Listing GPUs (`--list-gpus`)
 
@@ -196,6 +199,14 @@ nvidia-fan-control --list-gpus
 ```
 
 Prints each GPU's device index, name, UUID, fan count, current temperature and supported power-limit range, then exits. Use it to find the UUIDs for your `gpus:` entries.
+
+### Validating and previewing a config (`--read-config`)
+
+```
+nvidia-fan-control --read-config < config.yaml
+```
+
+Reads a config from stdin, validates it (errors go to stderr, exit status is non-zero when invalid) and prints a fan-curve preview per GPU to stdout.
 
 ### Passively cooled / fanless GPUs
 If no GPU on the system exposes controllable fans (e.g. passively cooled cards), the tool degrades to **power-limit-only mode**: configured power limits are applied once (persisting in the driver exactly as they do in fan-control mode), then the process exits successfully with status 0. The shipped systemd unit uses `Restart=on-failure`, so a clean exit is *not* restarted so there is no restart loop. If you write your own unit with `Restart=always`, systemd will keep restarting a fanless system forever; use `Restart=on-failure` instead.

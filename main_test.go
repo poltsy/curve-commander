@@ -360,8 +360,8 @@ func TestLoadConfig_ValidFile(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 50
-        fan-speed: 30
+      - max: 50
+        fan: 30
         hysteresis: 5`
 
 	err := os.WriteFile(configPath, []byte(content), 0644)
@@ -399,7 +399,7 @@ func TestLoadConfig_YAMLSpecifics(t *testing.T) {
 
 	t.Run("YAML 1.1 style booleans work", func(t *testing.T) {
 		for _, v := range []string{"yes", "Yes", "on", "ON", "True", "TRUE"} {
-			content := fmt.Sprintf("update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    kill-processes: %s\n    temperature-ranges:\n      - max-temperature: 100\n        fan-speed: 50\n        hysteresis: 3", v)
+			content := fmt.Sprintf("update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    kill-processes: %s\n    temperature-ranges:\n      - max: 100\n        fan: 50\n        hysteresis: 3", v)
 			config, err := loadConfiguration(createTempConfig(t, content))
 			if err != nil {
 				t.Fatalf("kill-processes: %s: loadConfiguration failed: %v", v, err)
@@ -414,11 +414,11 @@ func TestLoadConfig_YAMLSpecifics(t *testing.T) {
 		// DRY via plain YAML anchors: one range list shared by every GPU.
 		content := `update-ms: 5
 default-ranges: &ranges
-  - max-temperature: 40
-    fan-speed: 30
+  - max: 40
+    fan: 30
     hysteresis: 3
-  - max-temperature: 100
-    fan-speed: 100
+  - max: 100
+    fan: 100
     hysteresis: 3
 gpus:
   - uuid: GPU-test-0001
@@ -462,8 +462,10 @@ func TestLoadConfig_InvalidYAML(t *testing.T) {
 }
 
 func TestLoadConfig_EmptyDocument(t *testing.T) {
-	// An empty file and "{}" are both valid, empty YAML documents: the config
-	// loads with zero values (loadConfiguration then rejects what it must).
+	// An empty file and "{}" are valid, empty YAML documents, but validation
+	// rejects them: a config with no GPU entries manages nothing, so it must
+	// never load. loadConfig now validates (one implementation, shared with
+	// --read-config), so both paths must fail.
 	for _, content := range []string{"", "{}"} {
 		tmpDir := t.TempDir()
 		configPath := filepath.Join(tmpDir, "config.yaml")
@@ -473,17 +475,8 @@ func TestLoadConfig_EmptyDocument(t *testing.T) {
 			t.Fatalf("Failed to write test config: %v", err)
 		}
 
-		config, err := loadConfig(configPath)
-		if err != nil {
-			t.Fatalf("loadConfig failed: %v", err)
-		}
-
-		if config.TimeToUpdate != 0 {
-			t.Errorf("TimeToUpdate = %d, want 0", config.TimeToUpdate)
-		}
-
-		if len(config.GPUs) != 0 {
-			t.Errorf("GPUs length = %d, want 0", len(config.GPUs))
+		if _, err := loadConfig(configPath); err == nil {
+			t.Error("loadConfig accepted an empty config, want error")
 		}
 	}
 }
@@ -496,14 +489,14 @@ func TestLoadConfig_MultipleRanges(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 40
-        fan-speed: 30
+      - max: 40
+        fan: 30
         hysteresis: 3
-      - max-temperature: 60
-        fan-speed: 50
+      - max: 60
+        fan: 50
         hysteresis: 3
-      - max-temperature: 100
-        fan-speed: 100
+      - max: 100
+        fan: 100
         hysteresis: 3`
 
 	err := os.WriteFile(configPath, []byte(content), 0644)
@@ -536,8 +529,8 @@ func TestLoadConfiguration_ValidConfig(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -556,8 +549,8 @@ func TestLoadConfiguration_ZeroTimeToUpdate(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -576,8 +569,8 @@ func TestLoadConfiguration_NegativeTimeToUpdate(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -597,7 +590,7 @@ func TestLoadConfiguration_SensorSamplesDefaults(t *testing.T) {
 		"update-ms: 5",
 		"update-ms: 5\nsensor-samples: -3",
 	} {
-		content += "\ngpus:\n  - uuid: GPU-test-0001\n    temperature-ranges:\n      - max-temperature: 100\n        fan-speed: 50"
+		content += "\ngpus:\n  - uuid: GPU-test-0001\n    temperature-ranges:\n      - max: 100\n        fan: 50"
 		config, err := loadConfiguration(createTempConfig(t, content))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
@@ -646,8 +639,8 @@ gpus:
   - uuid: GPU-test-0001
     min-fan-speed: %d
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`, tt.set)
 			config, err := loadConfiguration(createTempConfig(t, content))
 			if err != nil {
@@ -673,8 +666,8 @@ gpus:
   - uuid: GPU-test-0001
     critical-temp: 95
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -693,8 +686,8 @@ func TestLoadConfiguration_CriticalTempDefault(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -714,8 +707,8 @@ gpus:
   - uuid: GPU-test-0001
     critical-temp: 0
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -735,8 +728,8 @@ gpus:
   - uuid: GPU-test-0001
     critical-temp: -50
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -798,23 +791,23 @@ gpus:
 }
 
 func TestLoadConfiguration_DecreasingMaxTemperature(t *testing.T) {
-	// Range bounds are derived from max-temperature alone, so a decreasing
-	// max-temperature is the only "inverted range" left to reject.
+	// Range bounds are derived from max alone, so a decreasing
+	// max is the only "inverted range" left to reject.
 	content := `update-ms: 5
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 40
-        fan-speed: 50
+      - max: 40
+        fan: 50
         hysteresis: 3
-      - max-temperature: 30
-        fan-speed: 70
+      - max: 30
+        fan: 70
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
 	if err == nil {
-		t.Error("Expected error for decreasing max-temperature, got nil")
+		t.Error("Expected error for decreasing max, got nil")
 	}
 }
 
@@ -823,14 +816,14 @@ func TestLoadConfiguration_FanSpeedAbove100(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 150
+      - max: 100
+        fan: 150
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
 	if err == nil {
-		t.Error("Expected error for fan-speed > 100, got nil")
+		t.Error("Expected error for fan > 100, got nil")
 	}
 }
 
@@ -839,14 +832,14 @@ func TestLoadConfiguration_NegativeFanSpeed(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: -10
+      - max: 100
+        fan: -10
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
 	if err == nil {
-		t.Error("Expected error for negative fan-speed, got nil")
+		t.Error("Expected error for negative fan, got nil")
 	}
 }
 
@@ -855,8 +848,8 @@ func TestLoadConfiguration_NegativeHysteresis(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: -5`
 	configPath := createTempConfig(t, content)
 
@@ -872,14 +865,14 @@ gpus:
   - uuid: GPU-test-0001
     limit-power: 250
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3
   - uuid: GPU-test-0002
     limit-power: 300
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -907,8 +900,8 @@ gpus:
   - uuid: GPU-test-0001
     limit-power: 0
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -927,8 +920,8 @@ gpus:
   - uuid: GPU-test-0001
     limit-power: -100
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -955,12 +948,12 @@ func TestLoadConfiguration_DuplicateUUID(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50`
+      - max: 100
+        fan: 50`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -973,8 +966,8 @@ func TestLoadConfiguration_EmptyUUID(t *testing.T) {
 	content := `update-ms: 5
 gpus:
   - temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50`
+      - max: 100
+        fan: 50`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -1051,12 +1044,12 @@ func TestLoadConfiguration_AsymmetricHysteresisFields(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 40
-        fan-speed: 30
+      - max: 40
+        fan: 30
         hysteresis-up: 2
         hysteresis-down: 0
-      - max-temperature: 100
-        fan-speed: 70
+      - max: 100
+        fan: 70
         hysteresis: 4`
 	configPath := createTempConfig(t, content)
 
@@ -1095,11 +1088,11 @@ func TestLoadConfiguration_NegativeHysteresisUp(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 40
-        fan-speed: 30
+      - max: 40
+        fan: 30
         hysteresis-up: -1
-      - max-temperature: 100
-        fan-speed: 70`
+      - max: 100
+        fan: 70`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -1113,11 +1106,11 @@ func TestLoadConfiguration_NegativeHysteresisDown(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 40
-        fan-speed: 30
+      - max: 40
+        fan: 30
         hysteresis-down: -1
-      - max-temperature: 100
-        fan-speed: 70`
+      - max: 100
+        fan: 70`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -1294,8 +1287,8 @@ func TestLoadConfiguration_MinHoldTimeDefault(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -1314,8 +1307,8 @@ gpus:
   - uuid: GPU-test-0001
     min-hold-s: 120
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -1380,8 +1373,8 @@ func TestLoadConfiguration_KillProcessesDefault(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -1400,8 +1393,8 @@ gpus:
   - uuid: GPU-test-0001
     kill-processes: true
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -1473,8 +1466,8 @@ gpus:
   - uuid: GPU-test-0001
     min-hold-s: -10
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -1511,20 +1504,20 @@ func TestPlausibleTemperature(t *testing.T) {
 }
 
 func TestRampSpeedForTemperature(t *testing.T) {
-	ranges := standardRanges() // anchors: 0°C→30, 40°C→40, 60°C→70, 80°C→100
+	ranges := standardRanges() // control points: 40°C→30, 60°C→40, 80°C→70, 100°C→100
 
 	tests := []struct {
 		name     string
 		temp     int
 		expected int
 	}{
-		{"below first anchor clamps", -5, 30},
-		{"at first anchor", 0, 30},
-		{"midpoint of first segment", 20, 35},
-		{"rounds halves away from zero", 30, 38}, // 30 + 0.75*10 = 37.5
-		{"at anchor is exact", 40, 40},
-		{"midpoint of second segment", 50, 55},
-		{"at last anchor clamps to ceiling", 80, 100},
+		{"below first point clamps", -5, 30},
+		{"flat below the first point", 0, 30},
+		{"midpoint of first segment", 50, 35},
+		{"rounds halves away from zero", 45, 33}, // 30 + 0.25*10 = 32.5
+		{"at point is exact", 40, 30},
+		{"midpoint of second segment", 70, 55},
+		{"at last point is the ceiling", 100, 100},
 		{"far above ceiling stays at ceiling", 150, 100},
 	}
 
@@ -1559,27 +1552,27 @@ func TestRampSpeedForTemperature_EmptyRanges(t *testing.T) {
 }
 
 func TestCurveSpeedForTemperature(t *testing.T) {
-	ranges := standardRanges() // anchors: 0°C→30, 40°C→40, 60°C→70, 80°C→100
+	ranges := standardRanges() // control points: 40°C→30, 60°C→40, 80°C→70, 100°C→100
 
 	// smoothstep(f) = f²(3-2f): eased toward the segment ends, so the curve
-	// hugs the cooler/hotter anchor speeds inside each segment.
+	// hugs the cooler/hotter control-point speeds inside each segment.
 	tests := []struct {
 		name     string
 		temp     int
 		expected int
 	}{
-		{"below first anchor clamps", -5, 30},
-		{"at first anchor", 0, 30},
+		{"below first point clamps", -5, 30},
+		{"flat below the first point", 0, 30},
 		// frac=0.25 → smoothstep=0.15625 → 30 + 1.5625 = 31.5625 (ramp would give 33)
-		{"quarter into first segment eases low", 10, 32},
+		{"quarter into first segment eases low", 45, 32},
 		// smoothstep(0.5) = 0.5: the midpoint is shared with the ramp
-		{"midpoint of first segment", 20, 35},
-		{"at anchor is exact", 40, 40},
+		{"midpoint of first segment", 50, 35},
+		{"at point is exact", 40, 30},
 		// frac=0.25 → 40 + 0.15625*30 = 44.6875 (ramp would give 48)
-		{"quarter into second segment eases low", 45, 45},
+		{"quarter into second segment eases low", 65, 45},
 		// frac=0.75 → 40 + 0.84375*30 = 65.3125 (ramp would give 63)
-		{"three quarters into second segment eases high", 55, 65},
-		{"at last anchor clamps to ceiling", 80, 100},
+		{"three quarters into second segment eases high", 75, 65},
+		{"at last point is the ceiling", 100, 100},
 		{"far above ceiling stays at ceiling", 150, 100},
 	}
 
@@ -1613,13 +1606,236 @@ func TestCurveSpeedForTemperature_EmptyRanges(t *testing.T) {
 	}
 }
 
+func TestPreviewSpeed_StepBands(t *testing.T) {
+	configPath := createTempConfig(t, `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    curve: step
+    temperature-ranges:
+      - max: 40
+        fan: 30
+      - max: 60
+        fan: 50
+      - max: 100
+        fan: 100`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	g := config.GPUs[0]
+	// Step shows the plain configured bands: each row lands on its range's
+	// speed, whatever the hysteresis would do at runtime.
+	for _, tt := range []struct{ temp, want int }{
+		{0, 30}, {35, 30}, {40, 50}, {55, 50}, {60, 100}, {95, 100},
+	} {
+		if got := previewSpeed(g, tt.temp); got != tt.want {
+			t.Errorf("previewSpeed(step, %d) = %d, want %d", tt.temp, got, tt.want)
+		}
+	}
+}
+
+func TestPreviewSpeed_StepBelowFloorIsUncontrolled(t *testing.T) {
+	configPath := createTempConfig(t, `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    floor-temperature: 30
+    temperature-ranges:
+      - max: 40
+        fan: 30`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	g := config.GPUs[0]
+	// Below floor-temperature the firmware owns the fans: no band to draw.
+	if got := previewSpeed(g, 25); got != 0 {
+		t.Errorf("previewSpeed below floor = %d, want 0", got)
+	}
+	if got := previewSpeed(g, 30); got != 30 {
+		t.Errorf("previewSpeed at floor = %d, want 30", got)
+	}
+}
+
+func TestRenderCurvePreview(t *testing.T) {
+	configPath := createTempConfig(t, `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    curve: gcurve
+    gamma: 2
+    min-fan-speed: 20
+    temperature-ranges:
+      - max: 40
+        fan: 30
+      - max: 60
+        fan: 50
+      - max: 96
+        fan: 100`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	out := renderCurvePreview(config, nil)
+
+	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+	// Header + 25 grid rows (0..96 °C in 4 °C steps); nothing at 100+ is drawn.
+	if len(lines) != 26 {
+		t.Fatalf("preview has %d lines, want 26 (header + 25 rows):\n%s", len(lines), out)
+	}
+	if !strings.Contains(lines[0], "GPU-test-0001") || !strings.Contains(lines[0], "gcurve") {
+		t.Errorf("header line = %q, want UUID and curve mode", lines[0])
+	}
+	// First row: 0 °C, the first range's speed; bars grow monotonically-ish
+	// down the grid (speeds are non-decreasing in temp for this config).
+	if !strings.HasPrefix(lines[1], "  0°C") {
+		t.Errorf("first row = %q, want it to start at 0°C", lines[1])
+	}
+	if !strings.Contains(lines[25], "100%") {
+		t.Errorf("last row = %q, want 100%%", lines[25])
+	}
+	// Step mode gets the hysteresis caveat; gcurve does not.
+	if strings.Contains(out, "hysteresis") {
+		t.Error("gcurve preview should not carry the step-mode hysteresis caveat")
+	}
+}
+
+func TestRenderCurvePreview_UUIDMarks(t *testing.T) {
+	configPath := createTempConfig(t, `update-ms: 5
+gpus:
+  - uuid: GPU-here
+    temperature-ranges:
+      - max: 100
+        fan: 50
+  - uuid: GPU-not-here
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+
+	// No hardware UUIDs: no marks at all.
+	if out := renderCurvePreview(config, nil); strings.Contains(out, "✓") || strings.Contains(out, "✗") {
+		t.Errorf("preview without hardware UUIDs should carry no marks:\n%s", out)
+	}
+
+	// With hardware UUIDs: "✓ UUID valid" next to the match, "✗ UUID not
+	// found" next to the miss. Tests run with stdout redirected, so marks are
+	// uncolored.
+	out := renderCurvePreview(config, []string{"GPU-here", "GPU-other"})
+	if !strings.Contains(out, "GPU-here ✓ UUID valid") {
+		t.Errorf("missing UUID-valid mark next to matched UUID:\n%s", out)
+	}
+	if !strings.Contains(out, "GPU-not-here ✗ UUID not found") {
+		t.Errorf("missing UUID-not-found mark next to unmatched UUID:\n%s", out)
+	}
+}
+
+func TestCheckUUIDs_RealHardware(t *testing.T) {
+	count := requireNVML(t)
+
+	uuids := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		device, ret := nvml.DeviceGetHandleByIndex(i)
+		if ret != nvml.SUCCESS {
+			t.Fatalf("GPU %d: DeviceGetHandleByIndex: %s", i, nvml.ErrorString(ret))
+		}
+		uuid, ret := device.GetUUID()
+		if ret != nvml.SUCCESS {
+			t.Fatalf("GPU %d: GetUUID: %s", i, nvml.ErrorString(ret))
+		}
+		uuids = append(uuids, uuid)
+	}
+
+	// A config whose UUIDs are all real must render every header marked ✓;
+	// one bogus UUID gets exactly one ✗. Tests run with stdout redirected,
+	// so marks are uncolored.
+	config := Config{}
+	for _, uuid := range uuids {
+		config.GPUs = append(config.GPUs, GPUConfig{
+			UUID:              uuid,
+			TemperatureRanges: []TemperatureRange{{MaxTemperature: 100, FanSpeed: 50}},
+		})
+	}
+	out := renderCurvePreview(config, uuids)
+	if n := strings.Count(out, "✓"); n != len(uuids) {
+		t.Errorf("preview has %d ✓ marks, want %d (one per real GPU)", n, len(uuids))
+	}
+	if n := strings.Count(out, "✗"); n != 0 {
+		t.Errorf("preview has %d ✗ marks, want 0 for all-real UUIDs", n)
+	}
+
+	bogus := Config{}
+	bogus.GPUs = append(config.GPUs, GPUConfig{
+		UUID:              "GPU-does-not-exist",
+		TemperatureRanges: []TemperatureRange{{MaxTemperature: 100, FanSpeed: 50}},
+	})
+	out = renderCurvePreview(bogus, uuids)
+	if n := strings.Count(out, "✗"); n != 1 {
+		t.Errorf("preview has %d ✗ marks, want 1 for the bogus UUID", n)
+	}
+}
+
+func TestGcurveSpeedForTemperature(t *testing.T) {
+	ranges := standardRanges() // control points: 40°C→30, 60°C→40, 80°C→70, 100°C→100
+
+	tests := []struct {
+		name     string
+		temp     int
+		gamma    float64
+		expected int
+	}{
+		// gamma=2 (back-loaded): frac=0.25 → frac²=0.0625 → 30 + 0.625 = 30.625 → 31
+		{"back-loaded quarter into first segment stays low", 45, 2, 31},
+		// frac=0.5 → 0.25 → 30 + 2.5 = 32.5, math.Round halves away from zero → 33
+		{"back-loaded midpoint", 50, 2, 33},
+		// frac=0.75 → 0.5625 → 30 + 5.625 = 35.625 → 36
+		{"back-loaded three quarters", 55, 2, 36},
+		// second segment: 40 + 0.0625*30 = 41.875 → 42
+		{"back-loaded quarter into second segment", 65, 2, 42},
+		// gamma=0.5 (front-loaded): frac=0.25 → sqrt=0.5 → 30 + 5 = 35
+		{"front-loaded quarter into first segment jumps high", 45, 0.5, 35},
+		// frac=0.75 → sqrt≈0.866 → 30 + 8.66 → 39
+		{"front-loaded three quarters", 55, 0.5, 39},
+		// control points are exact in both directions
+		{"first point", 40, 2, 30},
+		{"middle point", 60, 0.5, 40},
+		{"last point", 100, 2, 100},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := gcurveSpeedForTemperature(tt.temp, ranges, tt.gamma); got != tt.expected {
+				t.Errorf("gcurveSpeedForTemperature(%d, gamma=%v) = %d, want %d", tt.temp, tt.gamma, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestGcurveSpeedForTemperature_Monotonic(t *testing.T) {
+	ranges := standardRanges()
+	for _, gamma := range []float64{0.5, 1, 2} {
+		prev := gcurveSpeedForTemperature(0, ranges, gamma)
+		for temp := 1; temp <= 200; temp++ {
+			got := gcurveSpeedForTemperature(temp, ranges, gamma)
+			if got < prev {
+				t.Fatalf("gcurve speed dropped at %d°C (gamma=%v): %d after %d", temp, gamma, got, prev)
+			}
+			if got < 0 || got > 100 {
+				t.Fatalf("gcurve speed %d out of [0, 100] at %d°C", got, temp)
+			}
+			prev = got
+		}
+	}
+}
+
 func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 	rangesYAML := `    temperature-ranges:
-      - max-temperature: 40
-        fan-speed: 30
+      - max: 40
+        fan: 30
         hysteresis: 3
-      - max-temperature: 60
-        fan-speed: 40
+      - max: 60
+        fan: 40
         hysteresis: 3`
 
 	t.Run("defaults to 0", func(t *testing.T) {
@@ -1661,28 +1877,62 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 		}
 	})
 
-	t.Run("floor above the first range's max clamps to it and consumes the first range", func(t *testing.T) {
+	t.Run("floor above every range's max consumes them all", func(t *testing.T) {
+		// Valid, if degenerate: firmware owns the fans until critical-temp.
 		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: 200\n"+rangesYAML))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
-		if config.GPUs[0].FloorTemperature != 40 {
-			t.Errorf("FloorTemperature = %d, want 40 (clamped to first range's max)", config.GPUs[0].FloorTemperature)
+		if got := len(config.GPUs[0].TemperatureRanges); got != 0 {
+			t.Errorf("kept %d ranges, want 0 (floor consumed them all)", got)
 		}
-		// The first range is now empty: Min == Max == 40.
-		if config.GPUs[0].TemperatureRanges[0].MinTemperature != 40 {
-			t.Errorf("range 0 MinTemperature = %d, want 40 (eaten first range)", config.GPUs[0].TemperatureRanges[0].MinTemperature)
+		if got := config.GPUs[0].FloorTemperature; got != 200 {
+			t.Errorf("FloorTemperature = %d, want 200 (stays as configured)", got)
+		}
+	})
+
+	t.Run("floor consumes every range it overlaps", func(t *testing.T) {
+		// Ranges 40/60/80 with floor 50: the 40 band is consumed, the floor
+		// stays as configured and becomes the first surviving range's min.
+		threeRanges := `    temperature-ranges:
+      - max: 40
+        fan: 30
+      - max: 60
+        fan: 40
+      - max: 80
+        fan: 70`
+		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: 50\n"+threeRanges))
+		if err != nil {
+			t.Fatalf("loadConfiguration failed: %v", err)
+		}
+		if got := len(config.GPUs[0].TemperatureRanges); got != 2 {
+			t.Fatalf("kept %d ranges, want 2 (the 40 band consumed)", got)
+		}
+		if got := config.GPUs[0].TemperatureRanges[0].MinTemperature; got != 50 {
+			t.Errorf("first surviving range MinTemperature = %d, want 50 (the floor)", got)
+		}
+
+		// Floor 65 consumes both the 40 and 60 bands.
+		config, err = loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: 65\n"+threeRanges))
+		if err != nil {
+			t.Fatalf("loadConfiguration failed: %v", err)
+		}
+		if got := len(config.GPUs[0].TemperatureRanges); got != 1 {
+			t.Fatalf("kept %d ranges, want 1 (the 40 and 60 bands consumed)", got)
+		}
+		if got := config.GPUs[0].TemperatureRanges[0].MinTemperature; got != 65 {
+			t.Errorf("surviving range MinTemperature = %d, want 65 (the floor)", got)
 		}
 	})
 }
 
 func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 	rangesYAML := `    temperature-ranges:
-      - max-temperature: 40
-        fan-speed: 30
+      - max: 40
+        fan: 30
         hysteresis: 3
-      - max-temperature: 60
-        fan-speed: 40
+      - max: 60
+        fan: 40
         hysteresis: 3`
 
 	t.Run("healthy config logs no warnings", func(t *testing.T) {
@@ -1725,10 +1975,10 @@ func TestLoadConfiguration_CurveField(t *testing.T) {
 	content := `update-ms: 5
 gpus:
   - uuid: GPU-test-0001
-    curve: true
+    curve: scurve
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`
 	configPath := createTempConfig(t, content)
 
@@ -1736,8 +1986,8 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if !config.GPUs[0].Curve {
-		t.Error("Curve = false, want true")
+	if config.GPUs[0].Curve != "scurve" {
+		t.Errorf("Curve = %q, want scurve", config.GPUs[0].Curve)
 	}
 
 	// Omitted means step mode (the default).
@@ -1745,51 +1995,102 @@ gpus:
 gpus:
   - uuid: GPU-test-0001
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`)
 	config, err = loadConfiguration(configPath)
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].Curve {
-		t.Error("Curve = true, want false when omitted")
+	if config.GPUs[0].Curve != "step" {
+		t.Errorf("Curve = %q, want step when omitted", config.GPUs[0].Curve)
 	}
 }
 
-func TestLoadConfiguration_RampField(t *testing.T) {
+func TestLoadConfiguration_CurveRampField(t *testing.T) {
 	configPath := createTempConfig(t, `update-ms: 5
 gpus:
   - uuid: GPU-test-0001
-    ramp: true
+    curve: ramp
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`)
 	config, err := loadConfiguration(configPath)
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if !config.GPUs[0].Ramp {
-		t.Error("Ramp = false, want true")
-	}
-	if config.GPUs[0].Curve {
-		t.Error("Curve = true, want false when only ramp is set")
+	if config.GPUs[0].Curve != "ramp" {
+		t.Errorf("Curve = %q, want ramp", config.GPUs[0].Curve)
 	}
 }
 
-func TestLoadConfiguration_RampAndCurveMutuallyExclusive(t *testing.T) {
+func TestLoadConfiguration_InvalidCurveRejected(t *testing.T) {
 	configPath := createTempConfig(t, `update-ms: 5
 gpus:
   - uuid: GPU-test-0001
-    ramp: true
-    curve: true
+    curve: squiggle
     temperature-ranges:
-      - max-temperature: 100
-        fan-speed: 50
+      - max: 100
+        fan: 50
         hysteresis: 3`)
 	if _, err := loadConfiguration(configPath); err == nil {
-		t.Error("loadConfiguration accepted ramp and curve together, want error")
+		t.Error("loadConfiguration accepted an unknown curve mode, want error")
+	}
+}
+
+func TestLoadConfiguration_GammaDefaults(t *testing.T) {
+	// Unset gamma on gcurve means the default of 2.
+	configPath := createTempConfig(t, `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    curve: gcurve
+    temperature-ranges:
+      - max: 100
+        fan: 50
+        hysteresis: 3`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.GPUs[0].Gamma != 2 {
+		t.Errorf("Gamma = %v, want 2 by default", config.GPUs[0].Gamma)
+	}
+
+	// An explicit gamma is kept.
+	configPath = createTempConfig(t, `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    curve: gcurve
+    gamma: 0.5
+    temperature-ranges:
+      - max: 100
+        fan: 50
+        hysteresis: 3`)
+	config, err = loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.GPUs[0].Gamma != 0.5 {
+		t.Errorf("Gamma = %v, want 0.5", config.GPUs[0].Gamma)
+	}
+
+	// NaN gamma is not a usable exponent; it gets the default of 2.
+	configPath = createTempConfig(t, `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    curve: gcurve
+    gamma: .nan
+    temperature-ranges:
+      - max: 100
+        fan: 50
+        hysteresis: 3`)
+	config, err = loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.GPUs[0].Gamma != 2 {
+		t.Errorf("Gamma = %v, want 2 for NaN gamma", config.GPUs[0].Gamma)
 	}
 }
 

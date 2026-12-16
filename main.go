@@ -3,10 +3,12 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,7 +26,7 @@ const (
 	// temperatures (reads below 0 °C fail with NVML_ERROR_UNKNOWN instead),
 	// so 0 °C is as low as a reading can ever go and, at the default floor,
 	// the first range effectively means "everything colder than the second
-	// range's max-temperature".
+	// range's max".
 	firstRangeFloorC = 0
 	// defaultCriticalTemp is used when critical-temp is unset. reconcileCriticalTemp
 	// adjusts this value at startup when the hardware reports thresholds.
@@ -58,9 +60,19 @@ type GPUConfig struct {
 	KillProcesses bool `yaml:"kill-processes"`
 	// PowerLimitW is the power limit in watts (NVML APIs take milliwatts);
 	// 0 (default) leaves the card's power limit untouched.
-	PowerLimitW int  `yaml:"limit-power"`
-	Ramp        bool `yaml:"ramp"`
-	Curve       bool `yaml:"curve"`
+	PowerLimitW int `yaml:"limit-power"`
+	// Curve selects how fan speed maps across the ranges:
+	// step (default: constant per range, hysteresis applies)
+	// ramp (straight lines between anchors)
+	// scurve (smoothstep S-curve per segment)
+	// gcurve (power curve frac^gamma per segment)
+	// Only 'step' uses hysteresis; for all other modes speed is a function
+	// of temperature, with MinHoldTime still applying.
+	Curve string `yaml:"curve"`
+	// Gamma is the exponent for "gcurve" only: < 1 front-loads speed (fans
+	// respond early), > 1 back-loads it (quiet until near the top). <= 0 means
+	// the default of 2. Ignored unless curve is "gcurve".
+	Gamma float64 `yaml:"gamma"`
 	// MinFanSpeed is the lowest fan speed percentage the daemon commands
 	// (applies to step, ramp and curve modes alike). Many GPUs have a stall
 	// point below which the fans do not spin at all; commanding anything under
@@ -71,9 +83,10 @@ type GPUConfig struct {
 	// FloorTemperature is the lowest temperature the daemon manages. Below
 	// it, fan policy is left at driver/firmware control (AUTO) and the
 	// daemon only watches the temperature; at or above it, normal range
-	// logic (step or curve) takes over. Defaults to 0, which disables the
-	// feature: NVML cannot report sub-zero temperatures, so nothing would
-	// ever fall below a 0 °C floor.
+	// logic (step or curve) takes over. Every range whose max the floor
+	// meets or exceeds is consumed entirely. Defaults to 0, which disables
+	// the feature: NVML cannot report sub-zero temperatures, so nothing
+	// would ever fall below a 0 °C floor.
 	FloorTemperature int `yaml:"floor-temperature"`
 }
 
@@ -81,10 +94,10 @@ type TemperatureRange struct {
 	// MinTemperature is derived during validation, never read from YAML:
 	// ranges are contiguous by construction (the first starts at
 	// floor-temperature, each later one where the previous ends), so configs
-	// only need max-temperature.
+	// only need max.
 	MinTemperature int `yaml:"-"`
-	MaxTemperature int `yaml:"max-temperature"`
-	FanSpeed       int `yaml:"fan-speed"`
+	MaxTemperature int `yaml:"max"`
+	FanSpeed       int `yaml:"fan"`
 	Hysteresis     int `yaml:"hysteresis"`
 	// HysteresisUp/HysteresisDown optionally override Hysteresis per
 	// direction. A nil pointer means "unset" and falls back to Hysteresis;
@@ -109,53 +122,71 @@ func (r TemperatureRange) hysteresisDown() int {
 }
 
 func loadConfig(file string) (Config, error) {
-	var config Config
 	data, err := os.ReadFile(file)
 	if err != nil {
+		return Config{}, err
+	}
+	return parseConfig(data)
+}
+
+// parseConfig validates raw config bytes: YAML decode plus every default,
+// clamp and cross-field check. Both loadConfig (daemon path) and
+// --read-config (stdin path) go through it, so there is one validation
+// implementation.
+func parseConfig(data []byte) (Config, error) {
+	var config Config
+	if err := yaml.Unmarshal(data, &config); err != nil {
 		return config, err
 	}
-	err = yaml.Unmarshal(data, &config)
-	return config, err
+	return validateConfig(config)
 }
 
 // rampSpeedForTemperature maps temperature to a fan speed by linearly
-// interpolating between the ranges' anchors (lower bound -> fan-speed).
+// interpolating between the ranges' control points (max ->
+// fan).
 func rampSpeedForTemperature(temp int, ranges []TemperatureRange) int {
 	return easedSpeedForTemperature(temp, ranges, func(frac float64) float64 { return frac })
 }
 
 // curveSpeedForTemperature maps temperature to a fan speed along a true
 // S-curve: each segment's fraction is eased with a smoothstep (3f^2-2f^3),
-// so speed eases in and out at every anchor. Bounded and monotonic like the
-// ramp, just not at a constant rate.
+// so speed eases in and out at every control point. Bounded and monotonic
+// like the ramp, just not at a constant rate.
 func curveSpeedForTemperature(temp int, ranges []TemperatureRange) int {
 	return easedSpeedForTemperature(temp, ranges, func(frac float64) float64 {
 		return frac * frac * (3 - 2*frac)
 	})
 }
 
-// easedSpeedForTemperature is the shared skeleton for both modes: flat
-// below the first anchor and at or above the last, eased interpolation in
-// between. Unlike getFanSpeedForTemperature it is stateless: the speed is a
-// pure function of temperature, so no hysteresis or previous speed is needed.
-// Validation guarantees ranges is non-empty with derived, increasing
-// MinTemperature bounds and speeds in [0, 100].
+// gcurveSpeedForTemperature applies a one-sided power curve per segment:
+// speed eases as lo + (hi-lo) * frac^gamma. gamma < 1 front-loads speed
+// (fans respond early), gamma > 1 back-loads it (quiet until near the top).
+// gamma > 0 is guaranteed by config validation.
+func gcurveSpeedForTemperature(temp int, ranges []TemperatureRange, gamma float64) int {
+	return easedSpeedForTemperature(temp, ranges, func(frac float64) float64 {
+		return math.Pow(frac, gamma)
+	})
+}
+
+// easedSpeedForTemperature is the shared skeleton for the eased modes: each
+// range's fan is a control point placed at its max, and the curve passes
+// exactly through those points statelessly: the speed is a pure function of
+// temperature, so no hysteresis or previous speed is needed.
 func easedSpeedForTemperature(temp int, ranges []TemperatureRange, ease func(float64) float64) int {
 	if len(ranges) == 0 {
 		return 0
 	}
-	if temp <= ranges[0].MinTemperature {
+	if temp <= ranges[0].MaxTemperature {
 		return ranges[0].FanSpeed
 	}
-	if temp >= ranges[len(ranges)-1].MinTemperature {
+	if temp >= ranges[len(ranges)-1].MaxTemperature {
 		return ranges[len(ranges)-1].FanSpeed
 	}
 	for i := 0; i < len(ranges)-1; i++ {
-		lo, hi := ranges[i], ranges[i+1]
-		if temp < hi.MinTemperature {
-			span := hi.MinTemperature - lo.MinTemperature
-			frac := ease(float64(temp-lo.MinTemperature) / float64(span))
-			return int(math.Round(float64(lo.FanSpeed) + frac*float64(hi.FanSpeed-lo.FanSpeed)))
+		lo, hi := ranges[i].MaxTemperature, ranges[i+1].MaxTemperature
+		if temp < hi {
+			frac := ease(float64(temp-lo) / float64(hi-lo))
+			return int(math.Round(float64(ranges[i].FanSpeed) + frac*float64(ranges[i+1].FanSpeed-ranges[i].FanSpeed)))
 		}
 	}
 	return ranges[len(ranges)-1].FanSpeed
@@ -273,11 +304,21 @@ func (d *logDeduper) remember(key string) bool {
 var dedupedLog = newLogDeduper()
 
 func loadConfiguration(configPath string) (Config, error) {
-	config, err := loadConfig(configPath)
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		return Config{}, fmt.Errorf("failed to load config %s: %w", configPath, err)
+	}
+	config, err := parseConfig(data)
 	if err != nil {
 		return config, fmt.Errorf("failed to load config %s: %w", configPath, err)
 	}
+	return config, nil
+}
 
+// validateConfig applies every default, clamp and cross-field check to a
+// decoded config. It is the single validation implementation behind both
+// loadConfiguration (daemon, file) and --read-config (stdin).
+func validateConfig(config Config) (Config, error) {
 	if config.TimeToUpdate <= 0 {
 		log.Printf("WARN: update-ms (%d) is invalid, defaulting to 1000 milliseconds.", config.TimeToUpdate)
 		config.TimeToUpdate = 1000
@@ -338,8 +379,15 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 		}
 	}
 
-	if g.Ramp && g.Curve {
-		return fmt.Errorf("%s: ramp and curve are mutually exclusive; enable only one", prefix)
+	switch g.Curve {
+	case "", "step":
+		g.Curve = "step"
+	case "ramp", "scurve", "gcurve":
+	default:
+		return fmt.Errorf("%s: curve (%q) must be one of: step, ramp, scurve, gcurve", prefix, g.Curve)
+	}
+	if g.Curve == "gcurve" && (!(g.Gamma > 0)) { // (!(x > 0)) catches NaN
+		g.Gamma = 2
 	}
 
 	if len(g.TemperatureRanges) == 0 {
@@ -354,24 +402,28 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 		log.Printf("WARN: %s: floor-temperature is negative, clamping to %d.", prefix, firstRangeFloorC)
 		g.FloorTemperature = firstRangeFloorC
 	}
-	if g.FloorTemperature > g.TemperatureRanges[0].MaxTemperature {
-		log.Printf("WARN: %s: floor-temperature exceeds the first range's max-temperature; clamping: the first range is then left entirely to driver/firmware control.", prefix)
-		g.FloorTemperature = g.TemperatureRanges[0].MaxTemperature
+	// Every range the floor overlaps is consumed. Only leading ranges can
+	// be consumed this way; a later range still at or below the previous
+	// range's max is an ordering error, rejected in the loop below.
+	consumed := 0
+	for consumed < len(g.TemperatureRanges) && g.TemperatureRanges[consumed].MaxTemperature <= g.FloorTemperature {
+		consumed++
+	}
+	if consumed > 0 {
+		log.Printf("WARN: %s: floor-temperature (%d) consumes %d range(s) whose max it meets or exceeds: those temperatures are left entirely to driver/firmware control.", prefix, g.FloorTemperature, consumed)
+		g.TemperatureRanges = g.TemperatureRanges[consumed:]
 	}
 
-	// Range bounds are derived, not configured: each range starts where the
-	// previous one ends and the first starts at floor-temperature, so configs
-	// only need max-temperature.
+	// Ranges can't have gaps: each range starts where the previous one ends
+	// and the first starts at floor-temperature, so configs only need max.
 	floor := g.FloorTemperature
 	for i := range g.TemperatureRanges {
 		r := &g.TemperatureRanges[i]
-		// A floor equal to the first range's max-temperature is allowed and
-		// simply consumes that (now empty) first range.
-		if r.MaxTemperature <= floor && !(i == 0 && r.MaxTemperature == floor) {
-			return fmt.Errorf("%s: range %d: max-temperature (%d) must be greater than %d", prefix, i, r.MaxTemperature, floor)
+		if r.MaxTemperature <= floor {
+			return fmt.Errorf("%s: range %d: max (%d) must be greater than %d", prefix, i, r.MaxTemperature, floor)
 		}
 		if r.FanSpeed < 0 || r.FanSpeed > 100 {
-			return fmt.Errorf("%s: range %d: fan-speed (%d) must be between 0 and 100", prefix, i, r.FanSpeed)
+			return fmt.Errorf("%s: range %d: fan (%d) must be between 0 and 100", prefix, i, r.FanSpeed)
 		}
 		if r.Hysteresis < 0 {
 			return fmt.Errorf("%s: range %d: hysteresis (%d) must not be negative", prefix, i, r.Hysteresis)
@@ -393,8 +445,8 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 
 	// Degenerate-but-valid configurations are warned about, not rejected: the
 	// daemon still runs, it just can never reach the later ranges.
-	if g.CriticalTemp <= g.TemperatureRanges[0].MaxTemperature {
-		log.Printf("WARN: %s: critical-temp (%d°C) is at or below the first range's max-temperature (%d°C): any temperature hot enough for a later range is critical first, so fans run at the first range's speed below critical-temp and 100%% at or above it: later ranges are unreachable.", prefix, g.CriticalTemp, g.TemperatureRanges[0].MaxTemperature)
+	if len(g.TemperatureRanges) > 0 && g.CriticalTemp <= g.TemperatureRanges[0].MaxTemperature {
+		log.Printf("WARN: %s: critical-temp (%d°C) is at or below the first range's max (%d°C): any temperature hot enough for a later range is critical first, so fans run at the first range's speed below critical-temp and 100%% at or above it: later ranges are unreachable.", prefix, g.CriticalTemp, g.TemperatureRanges[0].MaxTemperature)
 	}
 	if g.FloorTemperature >= g.CriticalTemp {
 		log.Printf("WARN: %s: floor-temperature (%d°C) is at or above critical-temp (%d°C): the daemon never commands a configured speed: firmware control below the floor, emergency 100%% at or above critical-temp.", prefix, g.FloorTemperature, g.CriticalTemp)
@@ -961,6 +1013,19 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 		device := devices[i]
 		tempInt := temps[i]
 
+		// Precedence chain: critical-temp overrides the floor's firmware
+		// control, the floor overrides any configured ranges.
+		if tempInt >= g.CriticalTemp {
+			if !criticalActive[i] {
+				criticalActive[i] = true
+				log.Printf("CRITICAL: GPU %d temperature %d°C exceeds critical threshold! Activating emergency cooling.", i, tempInt)
+			}
+			floorAuto[i] = false // manual policy now owns the fans; floor tracking is stale
+			handleCriticalTemperature(device, i, fanCounts[i], prevFanSpeeds[i], g.KillProcesses)
+			continue
+		}
+		criticalActive[i] = false
+
 		if tempInt < g.FloorTemperature {
 			// Below the configured floor the driver/firmware owns the fans;
 			// the daemon only watches. The AUTO policy is commanded on the
@@ -986,23 +1051,15 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 			dedupedLog.logf("INFO: GPU %d back at or above floor-temperature (%d°C): resuming manual fan control.", i, g.FloorTemperature)
 		}
 
-		if tempInt >= g.CriticalTemp {
-			if !criticalActive[i] {
-				criticalActive[i] = true
-				log.Printf("CRITICAL: GPU %d temperature %d°C exceeds critical threshold! Activating emergency cooling.", i, tempInt)
-			}
-			handleCriticalTemperature(device, i, fanCounts[i], prevFanSpeeds[i], g.KillProcesses)
-			continue
-		}
-		criticalActive[i] = false
-
 		for fanIdx := 0; fanIdx < fanCounts[i]; fanIdx++ {
 			var newFanSpeed int
-			switch {
-			case g.Curve:
+			switch g.Curve {
+			case "scurve":
 				newFanSpeed = curveSpeedForTemperature(tempInt, g.TemperatureRanges)
-			case g.Ramp:
+			case "ramp":
 				newFanSpeed = rampSpeedForTemperature(tempInt, g.TemperatureRanges)
+			case "gcurve":
+				newFanSpeed = gcurveSpeedForTemperature(tempInt, g.TemperatureRanges, g.Gamma)
 			default:
 				newFanSpeed = getFanSpeedForTemperature(tempInt, prevFanSpeeds[i][fanIdx], g.TemperatureRanges)
 			}
@@ -1054,7 +1111,133 @@ func runMonitoringLoop(config Config, managedByIndex []int, count int, fanCounts
 	}
 }
 
-const usageText = `usage: nvidia-fan-control [--list-gpus | --write-config]
+// previewBarWidth is the character width of the fan bar in the
+// --read-config preview; speed maps linearly onto it.
+const previewBarWidth = 50
+
+// previewSpeed is the speed the preview shows for one temperature: the eased
+// curve functions for the eased modes, the plain configured band for step.
+// Step is deliberately naive (no hysteresis simulation): the preview says so.
+func previewSpeed(g GPUConfig, temp int) int {
+	switch g.Curve {
+	case "ramp":
+		return rampSpeedForTemperature(temp, g.TemperatureRanges)
+	case "scurve":
+		return curveSpeedForTemperature(temp, g.TemperatureRanges)
+	case "gcurve":
+		return gcurveSpeedForTemperature(temp, g.TemperatureRanges, g.Gamma)
+	default: // step: the constant speed of whichever range contains temp
+		for i, r := range g.TemperatureRanges {
+			if i == len(g.TemperatureRanges)-1 || temp < r.MaxTemperature {
+				if temp >= r.MinTemperature {
+					return r.FanSpeed
+				}
+			}
+		}
+		return 0 // below every range (e.g. below floor-temperature): firmware territory
+	}
+}
+
+// uuidMark renders the UUID-match marker next to a preview header
+// Colored only when stdout is a terminal.
+func uuidMark(matched, tty bool) string {
+	symbol := "✗"
+	if matched {
+		symbol = "✓"
+	}
+	word := " UUID not found"
+	if matched {
+		word = " UUID valid"
+	}
+	if tty {
+		if matched {
+			return " \x1b[32m" + symbol + word + "\x1b[0m"
+		}
+		return " \x1b[31m" + symbol + word + "\x1b[0m"
+	}
+	return " " + symbol + word
+}
+
+// stdoutIsTTY reports whether os.Stdout is a terminal (character device).
+func stdoutIsTTY() bool {
+	info, err := os.Stdout.Stat()
+	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
+}
+
+// renderCurvePreview draws the --read-config preview: for each configured GPU,
+func renderCurvePreview(config Config, hardwareUUIDs []string) string {
+	var b strings.Builder
+	for _, g := range config.GPUs {
+		mode := g.Curve
+		if mode == "gcurve" {
+			mode = fmt.Sprintf("gcurve gamma=%g", g.Gamma)
+		}
+		mark := ""
+		if hardwareUUIDs != nil {
+			mark = uuidMark(slices.Contains(hardwareUUIDs, g.UUID), stdoutIsTTY())
+		}
+		fmt.Fprintf(&b, "%s%s (curve: %s)\n", g.UUID, mark, mode)
+		if g.Curve == "step" {
+			b.WriteString("  step mode: bands as configured; real switching varies within ±hysteresis\n")
+		}
+		for temp := 0; temp < 100; temp += 4 {
+			speed := previewSpeed(g, temp)
+			if speed < g.MinFanSpeed {
+				speed = g.MinFanSpeed
+			}
+			blocks := int(math.Round(float64(speed) * previewBarWidth / 100))
+			fmt.Fprintf(&b, "%3d°C %3d%% %s\n", temp, speed, strings.Repeat("█", blocks))
+		}
+	}
+	return b.String()
+}
+
+// readHardwareUUIDs returns every visible NVIDIA device's UUID, or nil when
+// NVML is unavailable or no device exists: the UUID check is then skipped
+// (warned about) rather than fatal, so --read-config still previews on a
+// GPU-less machine.
+func readHardwareUUIDs() []string {
+	if ret := nvml.Init(); ret != nvml.SUCCESS {
+		log.Printf("WARN: NVML unavailable (%s); skipping UUID check.", nvml.ErrorString(ret))
+		return nil
+	}
+	defer nvml.Shutdown()
+	count, ret := nvml.DeviceGetCount()
+	if ret != nvml.SUCCESS {
+		log.Printf("WARN: DeviceGetCount failed (%s); skipping UUID check.", nvml.ErrorString(ret))
+		return nil
+	}
+	uuids := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		uuid := ""
+		if device, ret := nvml.DeviceGetHandleByIndex(i); ret == nvml.SUCCESS {
+			if u, ret := device.GetUUID(); ret == nvml.SUCCESS {
+				uuid = strings.TrimSpace(u)
+			}
+		}
+		uuids = append(uuids, uuid)
+	}
+	return uuids
+}
+
+// readConfigPreview implements the --read-config mode: reads a config from
+// stdin, validates it (errors go to stderr, non-zero exit)
+func readConfigPreview() int {
+	data, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		log.Printf("FATAL: reading stdin: %v", err)
+		return 1
+	}
+	config, err := parseConfig(data)
+	if err != nil {
+		log.Printf("FATAL: %v", err)
+		return 1
+	}
+	os.Stdout.WriteString(renderCurvePreview(config, readHardwareUUIDs()))
+	return 0
+}
+
+const usageText = `usage: nvidia-fan-control [--list-gpus | --write-config | --read-config]
 
   (no flags)         run the daemon; reads config.yaml from the working directory
   --list-gpus        print each GPU's device index, name, UUID, fan count,
@@ -1062,6 +1245,8 @@ const usageText = `usage: nvidia-fan-control [--list-gpus | --write-config]
   -w, --write-config print a fully commented template config.yaml to stdout
                      with one entry per detected GPU, UUIDs filled in from this
                      system; redirect it to a file, e.g. > config.yaml.
+  --read-config      read a config from stdin, validate it and print a fan
+                     curve preview per GPU; e.g. --read-config < config.yaml.
   -h, --help         show this help`
 
 // resolveCommand maps CLI arguments to what run() should do. Unknown arguments
@@ -1075,6 +1260,8 @@ func resolveCommand(args []string) string {
 		return "list-gpus"
 	case "-w", "--write-config":
 		return "write-config"
+	case "--read-config":
+		return "read-config"
 	case "-h", "--help":
 		return "help"
 	default:
@@ -1091,75 +1278,73 @@ func resolveCommand(args []string) string {
 const configTemplate = `# nvidia-fan-control configuration
 # Generated by: nvidia-fan-control --write-config
 #
-# Only GPUs listed below, matched by NVML UUID, are ever managed.
+# Only GPUs listed below are managed, matched by NVML UUID.
 # The UUIDs below were read from the system.
 
-# Milliseconds between temperature checks (daemon-wide).
+# Milliseconds between temperature checks.
 update-ms: 1000
 # How many temperature readings to average within each update-ms window,
-# sampled evenly across it (daemon-wide). 1 (default) disables smoothing.
+# sampled evenly across it. Default is no smoothing (1). 100Hz limit.
 sensor-samples: 1
 
 gpus:
 {{range .UUIDs}}  - uuid: {{.}}
-    # Lowest temperature the daemon manages. Below it the driver/firmware owns
-    # the fans (AUTO policy) and the daemon only watches; at or above it the
-    # temperature-ranges below take over. Default 0, which disables the feature:
-    # NVML cannot report sub-zero temperatures, so nothing ever falls below 0.
+    # Lowest temperature the daemon manages. Fans are set to auto below this.
+    # Default 0 (disabled): NVML can't report sub-zero temperatures.
     floor-temperature: 0
-    # Emergency cooling: at or above this temperature the fans go to 100%. When
-    # the driver exposes hardware thermal thresholds (typical on datacenter
-    # cards) this is clamped to stay below the shutdown threshold. Default 88.
+    # At or above this temperature the fans go to 100%. If the driver exposes
+    # hardware thermal thresholds this is clamped to stay below the shutdown
+    # threshold. Default 88.
     critical-temp: 88
-    # At emergency temperatures, terminate all compute and graphics processes
-    # using this GPU (SIGTERM, then SIGKILL after a 10s grace period) in
-    # addition to pinning the fans. Off by default: killing processes can take
-    # down a desktop session, so it must be asked for explicitly.
+    # When hitting critical temperature, terminate all compute and graphics
+    # processes using this GPU. Off by default.
     kill-processes: false
-    # Power limit in watts (e.g. 250). 0 (default) leaves the card's limit
-    # untouched; values outside what the card supports are clamped. Applied once
-    # at startup; persists until the next reboot or driver reload.
+    # Power limit in watts. 0 (default) leaves the card's limit untouched.
+    # Applied once at startup; persists until the next reboot or driver reload.
     limit-power: 0
-    # Ramped control: fan speed interpolates linearly between the ranges'
-    # anchors, so speed is a pure function of temperature (hysteresis unused).
-    # Mutually exclusive with curve.
-    ramp: false
-    # True-curve control: each segment is eased with an S-curve, slow near the
-    # anchors and fastest in between, so speed is a pure function of
-    # temperature (hysteresis unused). Mutually exclusive with ramp.
-    curve: false
-    # Lowest fan speed % the daemon will ever command, in any mode. Many GPUs
-    # have a stall point below which the fans do not spin at all; setting this
-    # to that percentage keeps them spinning. Default 0 (no floor).
+    # How fan speed maps across the ranges:
+    # step    constant per range, only mode where hysteresis applies;
+    #         fan is the speed for temps below max
+    # ramp    straight lines between control points
+    # scurve  smoothstep S-curve through the control points
+    # gcurve  power curve frac^gamma through the control points;
+    #         in these three modes fan is the speed AT max
+    curve: step
+    # gcurve exponent only, ignored if curve is not set to gcurve
+    # set to <1 to front-load, speed response immediately curves up and slows
+    # set to >1 to back-load, starts slow and curves up quickly at the end
+    # Default is 2, setting to 1 is identical to ramp.
+    gamma: 2
+    # Lowest fan speed % the daemon will ever set, in any mode.
+    # Does not override floor-temperature; does not apply when in auto mode
+    # Default 0.
     min-fan-speed: 0
     # Seconds a raised fan speed is held before the daemon is allowed to lower
-    # it again (time-domain damping; increases always apply immediately). 0
-    # (default) disables. Complements the temperature-domain hysteresis below.
+    # it again, increases always apply. Default 0.
     min-hold-s: 0
-    # Ordered ranges mapping temperature to fan speed. Ranges are contiguous by
-    # construction (each starts where the previous one ends, the first at
-    # floor-temperature), so only max-temperature is needed. The last range is
-    # unbounded above: any temperature at or above its lower bound maps to it.
+    # Ordered ranges mapping temperature to fan speed. No gaps; each starts
+    # where the previous one ends, the first at floor-temperature. The last
+    # range is unbounded above. In eased modes each range is a control point
+    # (max, fan) the curve passes through; step treats
+    # fan as the band value for temps below max.
     temperature-ranges:
-      # Everything at or below this temperature runs fans at fan-speed.
-      - max-temperature: 40
-        fan-speed: 30
+      - max: 40
+        fan: 30
         # Deadband in degrees C, applied in both directions, to stop the fans
         # oscillating while temperature hovers at a boundary. Default 0.
         hysteresis: 3
-      - max-temperature: 60
-        fan-speed: 40
-        hysteresis: 3
-      - max-temperature: 80
-        fan-speed: 70
-        hysteresis: 3
-      - max-temperature: 100
-        fan-speed: 100
-        hysteresis: 3
-        # Optional per-direction overrides of hysteresis (default: inherit the
-        # value above). Uncomment to use:
+        # Optional per-direction overrides of hysteresis
         # hysteresis-up: 3    # deadband when temperature rises into a hotter range
         # hysteresis-down: 3  # deadband when temperature falls into a cooler range
+      - max: 60
+        fan: 40
+        hysteresis: 3
+      - max: 80
+        fan: 70
+        hysteresis: 3
+      - max: 100
+        fan: 100
+        hysteresis: 3
 {{end}}`
 
 // configTemplateTmpl is the parsed configTemplate. Parse errors are a
@@ -1305,6 +1490,8 @@ func run() int {
 		return listGPUs()
 	case "write-config":
 		return writeConfigTemplate()
+	case "read-config":
+		return readConfigPreview()
 	case "help":
 		fmt.Println(usageText)
 		return 0
@@ -1335,8 +1522,7 @@ func run() int {
 	}
 
 	// Only GPUs matched by UUID are managed; everything else is left to the
-	// driver. This is the whole point of keying the config by UUID: the NVML
-	// device index is not stable across reboots or driver reloads.
+	// driver.
 	managedByIndex := managedByUUID(config.GPUs, hardwareUUIDs)
 	matched := make(map[int]bool)
 	managedCount := 0
