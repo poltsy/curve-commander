@@ -84,6 +84,11 @@ type GPUConfig struct {
 	// cycling forever. Set this to the stall point to keep fans spinning.
 	// 0 disables the floor (default).
 	MinFanSpeed int `yaml:"min-fan-speed"`
+	// FanOffset optionally shifts the commanded speed of each fan control by
+	// a fixed percentage. Applied after curve evaluation, the min-fan-speed
+	// floor is re-imposed. Entries beyond the controllable fan count are
+	// ignored; missing entries default to 0.
+	FanOffset []int `yaml:"fan-offset"`
 	// FloorTemperature is the lowest temperature the daemon manages. Below
 	// it, fan policy is left at driver/firmware control (AUTO) and the
 	// daemon only watches the temperature; at or above it, normal range
@@ -194,6 +199,23 @@ func easedSpeedForTemperature(temp int, ranges []TemperatureRange, ease func(flo
 		}
 	}
 	return ranges[len(ranges)-1].FanSpeed
+}
+
+// applyFanOffset shifts a speed by a per-controllable-fan percentage offset,
+// clamps the result to 0-100 and re-imposes the min-fan-speed floor, so
+// negative offsets can never command a fan below its floor.
+func applyFanOffset(speed, offset, minFanSpeed int) int {
+	speed += offset
+	if speed < 0 {
+		speed = 0
+	}
+	if speed > 100 {
+		speed = 100
+	}
+	if speed < minFanSpeed {
+		speed = minFanSpeed
+	}
+	return speed
 }
 
 func getFanSpeedForTemperature(temp, prevSpeed int, ranges []TemperatureRange) int {
@@ -1162,6 +1184,13 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 				newFanSpeed = g.MinFanSpeed
 			}
 			newFanSpeed = hold.resolve(i, fanIdx, prevFanSpeeds[i][fanIdx], newFanSpeed, time.Now())
+			// The offset shifts only the commanded value: prevFanSpeeds stays in
+			// config space so step-mode range inference and the hold gates keep
+			// seeing the configured speeds.
+			commanded := newFanSpeed
+			if fanIdx < len(g.FanOffset) {
+				commanded = applyFanOffset(newFanSpeed, g.FanOffset[fanIdx], g.MinFanSpeed)
+			}
 
 			if forceUpdate || newFanSpeed != prevFanSpeeds[i][fanIdx] {
 				ret = nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_MANUAL)
@@ -1173,13 +1202,13 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 					continue
 				}
 
-				ret = nvml.DeviceSetFanSpeed_v2(device, fanIdx, newFanSpeed)
+				ret = nvml.DeviceSetFanSpeed_v2(device, fanIdx, commanded)
 				if ret != nvml.SUCCESS {
-					dedupedLog.logf("ERROR: Unable to set fan speed for GPU %d Fan %d to %d%%: %v", i, fanIdx, newFanSpeed, nvml.ErrorString(ret))
+					dedupedLog.logf("ERROR: Unable to set fan speed for GPU %d Fan %d to %d%%: %v", i, fanIdx, commanded, nvml.ErrorString(ret))
 					continue
 				}
 
-				log.Printf("INFO: Updated GPU %d Fan %d: Temp=%d°C, PrevSpeed=%d%%, NewSpeed=%d%%", i, fanIdx, tempInt, prevFanSpeeds[i][fanIdx], newFanSpeed)
+				log.Printf("INFO: Updated GPU %d Fan %d: Temp=%d°C, PrevSpeed=%d%%, NewSpeed=%d%%", i, fanIdx, tempInt, prevFanSpeeds[i][fanIdx], commanded)
 				prevFanSpeeds[i][fanIdx] = newFanSpeed
 			}
 		}
@@ -1229,7 +1258,7 @@ func previewSpeed(g GPUConfig, temp int) int {
 				}
 			}
 		}
-		return 0 // below every range (e.g. below floor-temperature): firmware territory
+		return 0 // below floor
 	}
 }
 
@@ -1274,6 +1303,9 @@ func renderCurvePreview(config Config, hardwareUUIDs []string) string {
 		fmt.Fprintf(&b, "%s%s (curve: %s)\n", g.UUID, mark, mode)
 		if g.Curve == "step" {
 			b.WriteString("  step mode: bands as configured; real switching varies within ±hysteresis\n")
+		}
+		if len(g.FanOffset) > 0 {
+			b.WriteString("  fan-offset: preview shows the unshifted curve\n")
 		}
 		for temp := 0; temp < 100; temp += 4 {
 			speed := previewSpeed(g, temp)
@@ -1423,6 +1455,9 @@ gpus:
     # Needs NVML's energy counter; falls back to time-only holds when unavailable.
     # Default 0.
     min-hold-w: 0
+    # Optional per-controllable-fan speed offsets in +/- %
+    # negative offset will keep to the floor set by min-fan-speed
+    # fan-offset: [-1, 4]
     # Ordered ranges mapping temperature to fan speed. No gaps; each starts
     # where the previous one ends, the first at floor-temperature. The last
     # range is unbounded above. In eased modes each range is a control point
@@ -1668,6 +1703,9 @@ func run() int {
 			}
 			if config.GPUs[j].MinHoldW > 0 {
 				dedupedLog.logf("INFO: Fan speed decreases on GPU %d also require board power to drop at least %d W from the last raise.", i, config.GPUs[j].MinHoldW)
+			}
+			if extra := len(config.GPUs[j].FanOffset) - fanCounts[i]; extra > 0 {
+				dedupedLog.logf("WARN: GPU %d: fan-offset lists %d more entries than the %d controllable fan(s); extras ignored.", i, extra, fanCounts[i])
 			}
 		}
 	}

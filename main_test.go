@@ -1309,6 +1309,48 @@ func TestSpeedHoldTracker_PowerGateRaiseBeforeFirstReading(t *testing.T) {
 	}
 }
 
+func TestApplyFanOffset(t *testing.T) {
+	cases := []struct {
+		name        string
+		speed, off  int
+		minFanSpeed int
+		want        int
+	}{
+		{"zero offset is identity", 60, 0, 0, 60},
+		{"negative offset applies", 60, -10, 0, 50},
+		{"negative offset never goes below min-fan-speed", 60, -10, 55, 55},
+		{"large negative offset floors at min-fan-speed", 30, -100, 55, 55},
+		{"negative offset clamps at 0 without floor", 5, -100, 0, 0},
+		{"positive offset clamps at 100", 95, 10, 0, 100},
+		{"floor of 100 wins over positive offset", 95, 10, 100, 100},
+	}
+	for _, c := range cases {
+		if got := applyFanOffset(c.speed, c.off, c.minFanSpeed); got != c.want {
+			t.Errorf("%s: applyFanOffset(%d, %d, %d) = %d, want %d", c.name, c.speed, c.off, c.minFanSpeed, got, c.want)
+		}
+	}
+}
+
+func TestLoadConfiguration_FanOffset(t *testing.T) {
+	content := `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    fan-offset: [0, 10]
+    temperature-ranges:
+      - max: 100
+        fan: 50
+        hysteresis: 3`
+	configPath := createTempConfig(t, content)
+
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if got := config.GPUs[0].FanOffset; len(got) != 2 || got[0] != 0 || got[1] != 10 {
+		t.Errorf("FanOffset = %v, want [0 10]", got)
+	}
+}
+
 func TestHysteresisHoldInteraction(t *testing.T) {
 	// Drives the same composition the monitoring loop uses: hysteresis
 	// proposes against the *applied* speed, then the hold tracker gates drops.
