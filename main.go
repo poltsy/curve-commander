@@ -22,11 +22,7 @@ import (
 const (
 	CriticalFanSpeed = 100
 	// firstRangeFloorC is the default floor-temperature: the implicit lower
-	// bound of the first temperature range. NVML cannot report sub-zero
-	// temperatures (reads below 0 °C fail with NVML_ERROR_UNKNOWN instead),
-	// so 0 °C is as low as a reading can ever go and, at the default floor,
-	// the first range effectively means "everything colder than the second
-	// range's max".
+	// bound of the first temperature range.
 	firstRangeFloorC = 0
 	// defaultCriticalTemp is used when critical-temp is unset. reconcileCriticalTemp
 	// adjusts this value at startup when the hardware reports thresholds.
@@ -90,12 +86,8 @@ type GPUConfig struct {
 	// ignored; missing entries default to 0.
 	FanOffset []int `yaml:"fan-offset"`
 	// FloorTemperature is the lowest temperature the daemon manages. Below
-	// it, fan policy is left at driver/firmware control (AUTO) and the
-	// daemon only watches the temperature; at or above it, normal range
-	// logic (step or curve) takes over. Ranges are only consulted at or
-	// above the floor, so validation requires every range's max to exceed
-	// it. Defaults to 0, which disables the feature: NVML cannot report
-	// sub-zero temperatures, so nothing would ever fall below a 0 °C floor.
+	// it, fan policy is left at driver/firmware control (AUTO).
+	// Default 0
 	FloorTemperature int `yaml:"floor-temperature"`
 }
 
@@ -130,16 +122,8 @@ func (r TemperatureRange) hysteresisDown() int {
 	return r.Hysteresis
 }
 
-func loadConfig(file string) (Config, error) {
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return Config{}, err
-	}
-	return parseConfig(data)
-}
-
 // parseConfig validates raw config bytes: YAML decode plus every default,
-// clamp and cross-field check. Both loadConfig (daemon path) and
+// clamp and cross-field check. Both loadConfiguration (daemon path) and
 // --read-config (stdin path) go through it, so there is one validation
 // implementation.
 func parseConfig(data []byte) (Config, error) {
@@ -514,17 +498,14 @@ func clampCriticalTempToHardware(critical, slowdown, shutdown int) int {
 // managed GPU (best effort) and adjusts that GPU's CriticalTemp so emergency
 // cooling can engage before the hardware shuts down. Unmanaged GPUs are never
 // queried.
-func reconcileCriticalTemp(config *Config, managedByIndex []int) {
-	for i, j := range managedByIndex {
-		if j < 0 {
-			continue
-		}
+func reconcileCriticalTemp(config *Config, s *daemonState) {
+	forManaged(s.managedByIndex, func(i, j int) {
 		g := &config.GPUs[j]
 
 		device, ret := nvml.DeviceGetHandleByIndex(i)
 		if ret != nvml.SUCCESS {
 			log.Printf("WARN: Unable to get handle for GPU %d while reconciling critical-temp: %v", i, nvml.ErrorString(ret))
-			continue
+			return
 		}
 
 		var worstSlowdown, worstShutdown int
@@ -546,7 +527,7 @@ func reconcileCriticalTemp(config *Config, managedByIndex []int) {
 
 		if worstSlowdown == 0 && worstShutdown == 0 {
 			log.Printf("INFO: GPU %d (%s): NVML reports no hardware thermal thresholds (common on GeForce cards); using critical-temp=%d°C from config.", i, g.UUID, g.CriticalTemp)
-			continue
+			return
 		}
 
 		adjusted := clampCriticalTempToHardware(g.CriticalTemp, worstSlowdown, worstShutdown)
@@ -557,7 +538,7 @@ func reconcileCriticalTemp(config *Config, managedByIndex []int) {
 		if worstSlowdown > 0 && g.CriticalTemp >= worstSlowdown {
 			log.Printf("WARN: GPU %d (%s): critical-temp (%d°C) is at or above the hardware slowdown threshold (%d°C); the driver may begin thermal throttling before emergency cooling engages. Consider lowering critical-temp.", i, g.UUID, g.CriticalTemp, worstSlowdown)
 		}
-	}
+	})
 }
 
 // fallbackMaxPlausibleTempC is the ceiling used when NVML reports no
@@ -628,11 +609,50 @@ func initializeNVML() (cleanupFunc func(), err error) {
 	return cleanupFunc, nil
 }
 
-func initializeDevices() (count int, fanCounts []int, prevFanSpeeds [][]int, hardwareUUIDs []string, err error) {
+// withNVML initializes NVML, runs fn, and shuts NVML down afterwards, even
+// on error. Used by the one-shot CLI commands, which fail fast on a missing
+// driver instead of blocking for nvmlInitTimeout the way the daemon's startup
+// retry does.
+func withNVML(fn func() error) error {
+	if ret := nvml.Init(); ret != nvml.SUCCESS {
+		return fmt.Errorf("unable to initialize NVML: %v", nvml.ErrorString(ret))
+	}
+	defer nvml.Shutdown()
+	return fn()
+}
+
+// collectUUIDs returns one UUID per visible NVIDIA device, indexed by hardware
+// index. Devices whose handle or UUID cannot be read get fallback; an empty
+// UUID never matches a config entry, so such devices are simply left
+// unmanaged.
+func collectUUIDs(fallback string) ([]string, error) {
 	count, ret := nvml.DeviceGetCount()
 	if ret != nvml.SUCCESS {
-		return 0, nil, nil, nil, fmt.Errorf("unable to get NVIDIA device count: %v", nvml.ErrorString(ret))
+		return nil, fmt.Errorf("unable to get NVIDIA device count: %v", nvml.ErrorString(ret))
 	}
+	uuids := make([]string, count)
+	for i := 0; i < count; i++ {
+		uuids[i] = fallback
+		device, ret := nvml.DeviceGetHandleByIndex(i)
+		if ret != nvml.SUCCESS {
+			log.Printf("WARN: unable to get handle for device %d: %v", i, nvml.ErrorString(ret))
+			continue
+		}
+		if uuid, ret := device.GetUUID(); ret == nvml.SUCCESS {
+			uuids[i] = strings.TrimSpace(uuid)
+		} else {
+			log.Printf("WARN: unable to read UUID for device %d: %v", i, nvml.ErrorString(ret))
+		}
+	}
+	return uuids, nil
+}
+
+func initializeDevices() (count int, fanCounts []int, prevFanSpeeds [][]int, hardwareUUIDs []string, err error) {
+	hardwareUUIDs, err = collectUUIDs("")
+	if err != nil {
+		return 0, nil, nil, nil, err
+	}
+	count = len(hardwareUUIDs)
 	if count == 0 {
 		return 0, nil, nil, nil, fmt.Errorf("no NVIDIA devices found")
 	}
@@ -640,7 +660,6 @@ func initializeDevices() (count int, fanCounts []int, prevFanSpeeds [][]int, har
 
 	fanCounts = make([]int, count)
 	prevFanSpeeds = make([][]int, count)
-	hardwareUUIDs = make([]string, count)
 	initializedDevices := 0
 
 	for i := 0; i < count; i++ {
@@ -649,14 +668,6 @@ func initializeDevices() (count int, fanCounts []int, prevFanSpeeds [][]int, har
 			log.Printf("WARN: Unable to get handle for device %d: %v. Skipping device.", i, nvml.ErrorString(ret))
 			fanCounts[i] = 0
 			continue
-		}
-
-		// A UUID that cannot be read stays "", which can never match a
-		// config entry (empty UUIDs are rejected at load time).
-		if uuid, ret := device.GetUUID(); ret == nvml.SUCCESS {
-			hardwareUUIDs[i] = strings.TrimSpace(uuid)
-		} else {
-			log.Printf("WARN: Unable to read UUID for device %d: %v", i, nvml.ErrorString(ret))
 		}
 
 		var numFansInt int
@@ -713,28 +724,25 @@ func initializeDevices() (count int, fanCounts []int, prevFanSpeeds [][]int, har
 	return count, fanCounts, prevFanSpeeds, hardwareUUIDs, nil
 }
 
-func applyPowerLimit(config Config, managedByIndex []int) {
+func applyPowerLimit(config Config, s *daemonState) {
 	applied := false
-	for i, j := range managedByIndex {
-		if j < 0 {
-			continue
-		}
+	forManaged(s.managedByIndex, func(i, j int) {
 		g := &config.GPUs[j]
 		if g.PowerLimitW <= 0 {
-			continue
+			return
 		}
 		applied = true
 
 		device, ret := nvml.DeviceGetHandleByIndex(i)
 		if ret != nvml.SUCCESS {
 			log.Printf("WARN: Unable to get handle for GPU %d: cannot set power limit. %v", i, nvml.ErrorString(ret))
-			continue
+			return
 		}
 
 		minMW, maxMW, ret := nvml.DeviceGetPowerManagementLimitConstraints(device)
 		if ret != nvml.SUCCESS {
 			log.Printf("WARN: Unable to get power limit constraints for GPU %d: cannot set power limit. %v", i, nvml.ErrorString(ret))
-			continue
+			return
 		}
 
 		limitMW := int64(g.PowerLimitW) * 1000 // convert user-specified watts → milliwatts for NVML
@@ -758,26 +766,26 @@ func applyPowerLimit(config Config, managedByIndex []int) {
 		} else {
 			log.Printf("INFO: Set power limit for GPU %d (%s) to %d W.", i, g.UUID, limitMW/1000)
 		}
-	}
+	})
 	if !applied {
 		log.Println("INFO: No power limits configured for any managed GPU.")
 	}
 }
 
-func resetFansToAuto(managedByIndex []int, fanCounts []int) {
+func resetFansToAuto(s *daemonState) {
 	log.Println("INFO: Resetting managed fans to automatic control...")
-	for i, j := range managedByIndex {
-		if j < 0 || fanCounts[i] == 0 {
-			continue
+	forManaged(s.managedByIndex, func(i, j int) {
+		if s.fanCounts[i] == 0 {
+			return
 		}
 
 		device, ret := nvml.DeviceGetHandleByIndex(i)
 		if ret != nvml.SUCCESS {
 			log.Printf("ERROR: Unable to get handle for device %d during reset: %v", i, nvml.ErrorString(ret))
-			continue
+			return
 		}
 
-		for fanIdx := 0; fanIdx < fanCounts[i]; fanIdx++ {
+		for fanIdx := 0; fanIdx < s.fanCounts[i]; fanIdx++ {
 			ret = nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_TEMPERATURE_CONTINOUS_SW)
 			if ret != nvml.SUCCESS {
 				log.Printf("ERROR: Unable to reset fan %d on GPU %d to auto: %v", fanIdx, i, nvml.ErrorString(ret))
@@ -785,7 +793,7 @@ func resetFansToAuto(managedByIndex []int, fanCounts []int) {
 				log.Printf("INFO: Reset GPU %d Fan %d to automatic control", i, fanIdx)
 			}
 		}
-	}
+	})
 	log.Println("INFO: Fan reset complete.")
 }
 
@@ -793,51 +801,100 @@ func resetFansToAuto(managedByIndex []int, fanCounts []int) {
 // receiving SIGTERM during emergency cooling before we escalate to SIGKILL.
 const killEscalationGrace = 10 * time.Second
 
-// killAttempts records when each PID was first SIGTERM'd during emergency
-// cooling. killGPUProcesses runs on every monitoring cycle while a GPU stays
-// at or above critical-temp; this map ensures each process is signalled at
-// most twice (SIGTERM, then SIGKILL once the grace period elapses) instead of
-// being re-signalled every cycle. Only accessed from the monitoring loop's
-// goroutine (processDevices -> handleCriticalTemperature -> killGPUProcesses).
-var killAttempts = make(map[uint32]time.Time)
+// daemonState is all the per-device state of the managed fleet, indexed by
+// hardware device index. Everything in it belongs to the monitoring loop's
+// goroutine except nvmlMu, which the forced-exit cleanup path in run() also
+// takes so no NVML call can race nvml.Shutdown(). Always pass it by pointer:
+// the struct contains a mutex and must never be copied.
+type daemonState struct {
+	managedByIndex []int // hardware index -> config index; -1 = unmanaged, never commanded
+	fanCounts      []int
+	prevFanSpeeds  [][]int // [device][fan], config space (fan-offsets excluded)
+	// criticalActive[device] records whether the previous cycle was already in
+	// emergency mode, so the threshold-crossing CRITICAL message is logged on
+	// entry only and again whenever the condition recovers and re-crosses.
+	criticalActive []bool
+	// floorAuto[device] records whether the fans were last left to
+	// driver/firmware control (temperature below floor-temperature).
+	floorAuto    []bool
+	energy       []energyState        // NVML energy-counter baselines for the min-hold-w gate
+	killAttempts map[uint32]time.Time // PID -> first SIGTERM time; see killGPUProcesses
+	hold         *speedHoldTracker
+	nvmlMu       sync.Mutex
+}
 
-// criticalActive records, per device, whether the previous cycle was already in
-// emergency mode, so the threshold-crossing CRITICAL message is logged on entry
-// only and again whenever the condition recovers and re-crosses. Sized in run();
-// only accessed from the monitoring loop's goroutine.
-var criticalActive []bool
+// newDaemonState sizes all per-device state for the fleet described by
+// managedByIndex. fanCounts and prevFanSpeeds come from initializeDevices.
+func newDaemonState(managedByIndex []int, fanCounts []int, prevFanSpeeds [][]int) *daemonState {
+	count := len(managedByIndex)
+	return &daemonState{
+		managedByIndex: managedByIndex,
+		fanCounts:      fanCounts,
+		prevFanSpeeds:  prevFanSpeeds,
+		criticalActive: make([]bool, count),
+		floorAuto:      make([]bool, count),
+		energy:         make([]energyState, count),
+		killAttempts:   make(map[uint32]time.Time),
+	}
+}
 
-func handleCriticalTemperature(device nvml.Device, deviceIdx int, fanCount int, prevFanSpeeds []int, killEnabled bool) {
-	for fanIdx := 0; fanIdx < fanCount; fanIdx++ {
-		if prevFanSpeeds[fanIdx] == CriticalFanSpeed {
+// forManaged calls fn(hwIdx, cfgIdx) for every hardware device index that a
+// config entry manages; unmanaged devices are skipped.
+func forManaged(managedByIndex []int, fn func(hwIdx, cfgIdx int)) {
+	for i, j := range managedByIndex {
+		if j >= 0 {
+			fn(i, j)
+		}
+	}
+}
+
+// setFanSpeed puts one fan under manual control and commands a speed. It is
+// the single path through which the daemon ever writes a fan speed, shared by
+// normal range control and emergency cooling. A fan whose driver rejects the
+// MANUAL policy is left to the driver: commanding a speed on it would do
+// nothing either way.
+func setFanSpeed(device nvml.Device, deviceIdx, fanIdx, speed int) bool {
+	if ret := nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_MANUAL); ret != nvml.SUCCESS {
+		if ret != nvml.ERROR_NOT_SUPPORTED {
+			dedupedLog.logf("ERROR: Unable to set manual fan control policy for GPU %d Fan %d: %v", deviceIdx, fanIdx, nvml.ErrorString(ret))
+		} else {
+			dedupedLog.logf("WARN: Manual fan control policy not supported for GPU %d Fan %d; leaving it to the driver.", deviceIdx, fanIdx)
+		}
+		return false
+	}
+	if ret := nvml.DeviceSetFanSpeed_v2(device, fanIdx, speed); ret != nvml.SUCCESS {
+		dedupedLog.logf("ERROR: Unable to set fan speed for GPU %d Fan %d to %d%%: %v", deviceIdx, fanIdx, speed, nvml.ErrorString(ret))
+		return false
+	}
+	return true
+}
+
+func (s *daemonState) handleCriticalTemperature(device nvml.Device, deviceIdx int, killEnabled bool) {
+	for fanIdx := 0; fanIdx < s.fanCounts[deviceIdx]; fanIdx++ {
+		if s.prevFanSpeeds[deviceIdx][fanIdx] == CriticalFanSpeed {
 			// Already at emergency speed; skip the redundant NVML writes and
 			// their per-cycle log lines.
 			continue
 		}
-
-		ret := nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_MANUAL)
-		if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
-			dedupedLog.logf("ERROR: Unable to set manual fan control policy for GPU %d Fan %d: %v", deviceIdx, fanIdx, nvml.ErrorString(ret))
-			continue
-		}
-
-		ret = nvml.DeviceSetFanSpeed_v2(device, fanIdx, CriticalFanSpeed)
-		if ret != nvml.SUCCESS {
-			dedupedLog.logf("ERROR: Unable to set emergency fan speed for GPU %d Fan %d: %v", deviceIdx, fanIdx, nvml.ErrorString(ret))
-		} else {
+		if setFanSpeed(device, deviceIdx, fanIdx, CriticalFanSpeed) {
 			dedupedLog.logf("CRITICAL: GPU %d Fan %d set to %d%% (emergency)", deviceIdx, fanIdx, CriticalFanSpeed)
-			prevFanSpeeds[fanIdx] = CriticalFanSpeed
+			s.prevFanSpeeds[deviceIdx][fanIdx] = CriticalFanSpeed
 		}
 	}
 
 	if killEnabled {
-		killGPUProcesses(device, deviceIdx)
+		s.killGPUProcesses(device, deviceIdx)
 	} else {
 		dedupedLog.logf("INFO: kill-processes is disabled; running processes on GPU %d are not terminated.", deviceIdx)
 	}
 }
 
-func killGPUProcesses(device nvml.Device, deviceIdx int) {
+// killGPUProcesses terminates every process NVML reports on the device.
+// s.killAttempts records when each PID was first SIGTERM'd: this runs on every
+// monitoring cycle while a GPU stays at or above critical-temp, and the map
+// ensures each process is signalled at most twice (SIGTERM, then SIGKILL once
+// the grace period elapses) instead of being re-signalled every cycle.
+func (s *daemonState) killGPUProcesses(device nvml.Device, deviceIdx int) {
 	var pidsToKill []uint32
 
 	computeProcesses, ret := nvml.DeviceGetComputeRunningProcesses(device)
@@ -878,9 +935,9 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 
 	now := time.Now()
 	for _, pid := range pidsToKill {
-		firstSeen, tracked := killAttempts[pid]
+		firstSeen, tracked := s.killAttempts[pid]
 		if !tracked {
-			killAttempts[pid] = now
+			s.killAttempts[pid] = now
 			if err := syscall.Kill(int(pid), syscall.SIGTERM); err != nil {
 				dedupedLog.logf("ERROR: Failed to send SIGTERM to PID %d: %v", pid, err)
 				continue
@@ -897,14 +954,14 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 		if err := syscall.Kill(int(pid), syscall.SIGKILL); err != nil {
 			if errors.Is(err, syscall.ESRCH) {
 				// Process is already gone; stop tracking it.
-				delete(killAttempts, pid)
+				delete(s.killAttempts, pid)
 				continue
 			}
 			dedupedLog.logf("ERROR: Failed to escalate PID %d to SIGKILL: %v", pid, err)
 			continue
 		}
 		dedupedLog.logf("CRITICAL: Sent SIGKILL to PID %d", pid)
-		delete(killAttempts, pid)
+		delete(s.killAttempts, pid)
 	}
 }
 
@@ -984,23 +1041,19 @@ type energyState struct {
 	known bool
 }
 
-// energyStates is sized in run(); only accessed from the monitoring loop's
-// goroutine.
-var energyStates []energyState
-
 // cyclePowerW returns the average board power in watts over the interval since
 // the previous call for this device, derived from NVML's cumulative energy
 // counter. The first call establishes a baseline and reports unknown; a counter
 // that went backwards (driver reload) is re-baselined and also reports unknown.
 // Unknown means the min-hold-w gate must not block.
-func cyclePowerW(deviceIdx int, device nvml.Device) (int, bool) {
+func (s *daemonState) cyclePowerW(deviceIdx int, device nvml.Device) (int, bool) {
 	e, ret := device.GetTotalEnergyConsumption()
 	if ret != nvml.SUCCESS {
 		dedupedLog.logf("WARN: GPU %d: energy counter unavailable (%s); min-hold-w gate inactive.", deviceIdx, nvml.ErrorString(ret))
 		return 0, false
 	}
 	now := time.Now()
-	st := &energyStates[deviceIdx]
+	st := &s.energy[deviceIdx]
 	if !st.known {
 		st.mJ, st.at, st.known = e, now, true
 		return 0, false
@@ -1018,12 +1071,6 @@ func cyclePowerW(deviceIdx int, device nvml.Device) (int, bool) {
 	}
 	return int(math.Round(float64(deltaMJ) / 1000 / secs)), true
 }
-
-// nvmlMu serializes NVML access between the monitoring loop and the
-// forced-exit cleanup path in run(). Individual NVML device calls are
-// thread-safe, but nvml.Shutdown() concurrent with any other NVML call is not,
-// so the cleanup path must wait for the in-flight cycle to finish.
-var nvmlMu sync.Mutex
 
 // samplingGap is the delay between consecutive samples: the window divided
 // evenly, floored at 10ms because reading faster than that just returns
@@ -1067,9 +1114,14 @@ func sampledTemperature(device nvml.Device, samples, windowMs, shutdownTemp int)
 	return int(math.Round(sum / float64(count))), samples - count, nvml.SUCCESS
 }
 
-func processDevices(config Config, managedByIndex []int, count int, fanCounts []int, prevFanSpeeds [][]int, hold *speedHoldTracker, floorAuto []bool, forceUpdate bool) {
-	nvmlMu.Lock()
-	defer nvmlMu.Unlock()
+func processDevices(config Config, s *daemonState, forceUpdate bool) {
+	s.nvmlMu.Lock()
+	defer s.nvmlMu.Unlock()
+
+	managedByIndex, fanCounts := s.managedByIndex, s.fanCounts
+	count := len(managedByIndex)
+	prevFanSpeeds, hold, floorAuto := s.prevFanSpeeds, s.hold, s.floorAuto
+	criticalActive := s.criticalActive
 
 	// Sample all GPUs concurrently
 	devices := make([]nvml.Device, count)
@@ -1128,7 +1180,7 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 				log.Printf("CRITICAL: GPU %d temperature %d°C exceeds critical threshold! Activating emergency cooling.", i, tempInt)
 			}
 			floorAuto[i] = false // manual policy now owns the fans; floor tracking is stale
-			handleCriticalTemperature(device, i, fanCounts[i], prevFanSpeeds[i], g.KillProcesses)
+			s.handleCriticalTemperature(device, i, g.KillProcesses)
 			continue
 		}
 		criticalActive[i] = false
@@ -1159,7 +1211,7 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 		}
 
 		if g.MinHoldW > 0 {
-			watts, known := cyclePowerW(i, device)
+			watts, known := s.cyclePowerW(i, device)
 			hold.setPower(i, watts, known)
 		}
 
@@ -1188,33 +1240,19 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 			}
 
 			if forceUpdate || newFanSpeed != prevFanSpeeds[i][fanIdx] {
-				ret = nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_MANUAL)
-				if ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
-					dedupedLog.logf("ERROR: Unable to set manual fan control policy for GPU %d Fan %d: %v", i, fanIdx, nvml.ErrorString(ret))
-					continue
-				} else if ret == nvml.ERROR_NOT_SUPPORTED {
-					dedupedLog.logf("WARN: Manual fan control policy not supported for GPU %d Fan %d. Cannot set speed.", i, fanIdx)
-					continue
+				if setFanSpeed(device, i, fanIdx, commanded) {
+					log.Printf("INFO: Updated GPU %d Fan %d: Temp=%d°C, PrevSpeed=%d%%, NewSpeed=%d%%", i, fanIdx, tempInt, prevFanSpeeds[i][fanIdx], commanded)
+					prevFanSpeeds[i][fanIdx] = newFanSpeed
 				}
-
-				ret = nvml.DeviceSetFanSpeed_v2(device, fanIdx, commanded)
-				if ret != nvml.SUCCESS {
-					dedupedLog.logf("ERROR: Unable to set fan speed for GPU %d Fan %d to %d%%: %v", i, fanIdx, commanded, nvml.ErrorString(ret))
-					continue
-				}
-
-				log.Printf("INFO: Updated GPU %d Fan %d: Temp=%d°C, PrevSpeed=%d%%, NewSpeed=%d%%", i, fanIdx, tempInt, prevFanSpeeds[i][fanIdx], commanded)
-				prevFanSpeeds[i][fanIdx] = newFanSpeed
 			}
 		}
 	}
 }
 
-func runMonitoringLoop(config Config, managedByIndex []int, count int, fanCounts []int, prevFanSpeeds [][]int, hold *speedHoldTracker, stopChan <-chan struct{}) {
+func runMonitoringLoop(config Config, s *daemonState, stopChan <-chan struct{}) {
 	log.Println("INFO: Starting monitoring loop...")
 
-	floorAuto := make([]bool, count)
-	processDevices(config, managedByIndex, count, fanCounts, prevFanSpeeds, hold, floorAuto, true)
+	processDevices(config, s, true)
 
 	ticker := time.NewTicker(time.Duration(config.TimeToUpdate) * time.Millisecond)
 	defer ticker.Stop()
@@ -1225,7 +1263,7 @@ func runMonitoringLoop(config Config, managedByIndex []int, count int, fanCounts
 			log.Println("INFO: Received shutdown signal, stopping monitoring loop...")
 			return
 		case <-ticker.C:
-			processDevices(config, managedByIndex, count, fanCounts, prevFanSpeeds, hold, floorAuto, false)
+			processDevices(config, s, false)
 		}
 	}
 }
@@ -1319,25 +1357,15 @@ func renderCurvePreview(config Config, hardwareUUIDs []string) string {
 // (warned about) rather than fatal, so --read-config still previews on a
 // GPU-less machine.
 func readHardwareUUIDs() []string {
-	if ret := nvml.Init(); ret != nvml.SUCCESS {
-		log.Printf("WARN: NVML unavailable (%s); skipping UUID check.", nvml.ErrorString(ret))
+	var uuids []string
+	err := withNVML(func() error {
+		var err error
+		uuids, err = collectUUIDs("")
+		return err
+	})
+	if err != nil {
+		log.Printf("WARN: %v; skipping UUID check.", err)
 		return nil
-	}
-	defer nvml.Shutdown()
-	count, ret := nvml.DeviceGetCount()
-	if ret != nvml.SUCCESS {
-		log.Printf("WARN: DeviceGetCount failed (%s); skipping UUID check.", nvml.ErrorString(ret))
-		return nil
-	}
-	uuids := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		uuid := ""
-		if device, ret := nvml.DeviceGetHandleByIndex(i); ret == nvml.SUCCESS {
-			if u, ret := device.GetUUID(); ret == nvml.SUCCESS {
-				uuid = strings.TrimSpace(u)
-			}
-		}
-		uuids = append(uuids, uuid)
 	}
 	return uuids
 }
@@ -1496,35 +1524,19 @@ func renderConfigTemplate(uuids []string) string {
 // commented template config.yaml to stdout, with one entry per detected GPU
 // and its real NVML UUID filled in.
 func writeConfigTemplate() int {
-	if ret := nvml.Init(); ret != nvml.SUCCESS {
-		log.Printf("FATAL: unable to initialize NVML: %v", nvml.ErrorString(ret))
+	var uuids []string
+	err := withNVML(func() error {
+		var err error
+		uuids, err = collectUUIDs("GPU-UNREADABLE")
+		return err
+	})
+	if err != nil {
+		log.Printf("FATAL: %v", err)
 		return 1
 	}
-	defer nvml.Shutdown()
-
-	count, ret := nvml.DeviceGetCount()
-	if ret != nvml.SUCCESS {
-		log.Printf("FATAL: unable to get NVIDIA device count: %v", nvml.ErrorString(ret))
-		return 1
-	}
-	if count == 0 {
+	if len(uuids) == 0 {
 		log.Printf("FATAL: no NVIDIA devices found; cannot fill in UUIDs.")
 		return 1
-	}
-
-	uuids := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		uuid := "GPU-UNREADABLE"
-		if device, ret := nvml.DeviceGetHandleByIndex(i); ret == nvml.SUCCESS {
-			if u, ret := device.GetUUID(); ret == nvml.SUCCESS {
-				uuid = strings.TrimSpace(u)
-			} else {
-				log.Printf("WARN: unable to read UUID for device %d: %v", i, nvml.ErrorString(ret))
-			}
-		} else {
-			log.Printf("WARN: unable to get handle for device %d: %v", i, nvml.ErrorString(ret))
-		}
-		uuids = append(uuids, uuid)
 	}
 
 	os.Stdout.WriteString(renderConfigTemplate(uuids))
@@ -1533,23 +1545,23 @@ func writeConfigTemplate() int {
 
 // listGPUs implements the --list-gpus mode: a read-only summary of each GPU
 func listGPUs() int {
-	// One init attempt is enough here: this is an interactive command, so a
-	// missing driver should fail fast rather than block for nvmlInitTimeout
-	// the way the daemon's startup retry does.
-	if ret := nvml.Init(); ret != nvml.SUCCESS {
-		log.Printf("FATAL: unable to initialize NVML: %v", nvml.ErrorString(ret))
+	if err := withNVML(listGPUGroup); err != nil {
+		log.Printf("FATAL: %v", err)
 		return 1
 	}
-	defer nvml.Shutdown()
+	return 0
+}
 
+// listGPUGroup prints the read-only summary of every visible GPU. Runs with
+// NVML already initialized (see withNVML).
+func listGPUGroup() error {
 	count, ret := nvml.DeviceGetCount()
 	if ret != nvml.SUCCESS {
-		log.Printf("FATAL: unable to get NVIDIA device count: %v", nvml.ErrorString(ret))
-		return 1
+		return fmt.Errorf("unable to get NVIDIA device count: %v", nvml.ErrorString(ret))
 	}
 	if count == 0 {
 		fmt.Println("No NVIDIA devices found.")
-		return 0
+		return nil
 	}
 
 	fmt.Printf("Found %d NVIDIA device(s).\n", count)
@@ -1557,7 +1569,7 @@ func listGPUs() int {
 		fmt.Println()
 		printGPUSummary(i)
 	}
-	return 0
+	return nil
 }
 
 // printGPUSummary prints the fields a config cares about for one GPU.
@@ -1688,41 +1700,36 @@ func run() int {
 		return 1
 	}
 
-	reconcileCriticalTemp(&config, managedByIndex)
+	state := newDaemonState(managedByIndex, fanCounts, prevFanSpeeds)
 
-	criticalActive = make([]bool, count)
-	energyStates = make([]energyState, count)
-
-	applyPowerLimit(config, managedByIndex)
+	reconcileCriticalTemp(&config, state)
+	applyPowerLimit(config, state)
 
 	// min-hold-s and min-hold-w are per GPU: build the per-device slices the
 	// tracker wants.
 	minHold := make([]int, count)
 	minHoldW := make([]int, count)
-	for i, j := range managedByIndex {
-		if j >= 0 {
-			minHold[i] = config.GPUs[j].MinHoldTime
-			minHoldW[i] = config.GPUs[j].MinHoldW
-			if config.GPUs[j].MinHoldTime > 0 {
-				dedupedLog.logf("INFO: Fan speed decreases on GPU %d are held for at least %d second(s) after each raise.", i, config.GPUs[j].MinHoldTime)
-			}
-			if config.GPUs[j].MinHoldW > 0 {
-				dedupedLog.logf("INFO: Fan speed decreases on GPU %d also require board power to drop at least %d W from the last raise.", i, config.GPUs[j].MinHoldW)
-			}
-			if extra := len(config.GPUs[j].FanOffset) - fanCounts[i]; extra > 0 {
-				dedupedLog.logf("WARN: GPU %d: fan-offset lists %d more entries than the %d controllable fan(s); extras ignored.", i, extra, fanCounts[i])
-			}
+	forManaged(managedByIndex, func(i, j int) {
+		minHold[i] = config.GPUs[j].MinHoldTime
+		minHoldW[i] = config.GPUs[j].MinHoldW
+		if config.GPUs[j].MinHoldTime > 0 {
+			dedupedLog.logf("INFO: Fan speed decreases on GPU %d are held for at least %d second(s) after each raise.", i, config.GPUs[j].MinHoldTime)
 		}
-	}
-	holdTracker := newSpeedHoldTracker(minHold, minHoldW, count, fanCounts)
+		if config.GPUs[j].MinHoldW > 0 {
+			dedupedLog.logf("INFO: Fan speed decreases on GPU %d also require board power to drop at least %d W from the last raise.", i, config.GPUs[j].MinHoldW)
+		}
+		if extra := len(config.GPUs[j].FanOffset) - fanCounts[i]; extra > 0 {
+			dedupedLog.logf("WARN: GPU %d: fan-offset lists %d more entries than the %d controllable fan(s); extras ignored.", i, extra, fanCounts[i])
+		}
+	})
+	state.hold = newSpeedHoldTracker(minHold, minHoldW, count, fanCounts)
 
 	hasControllableFans := false
-	for i, j := range managedByIndex {
-		if j >= 0 && fanCounts[i] > 0 {
+	forManaged(managedByIndex, func(i, j int) {
+		if fanCounts[i] > 0 {
 			hasControllableFans = true
-			break
 		}
-	}
+	})
 
 	if !hasControllableFans {
 		log.Println("INFO: No managed devices with controllable fans found; running in power-limit-only mode. Exiting cleanly.")
@@ -1745,16 +1752,16 @@ func run() int {
 		// monitoring cycle to finish first, so no NVML call can race with
 		// nvml.Shutdown(). If the driver is wedged mid-call the lock is never
 		// released and we hang here, SIGKILL (kill -9) remains the only hard escape.
-		nvmlMu.Lock()
-		resetFansToAuto(managedByIndex, fanCounts)
+		state.nvmlMu.Lock()
+		resetFansToAuto(state)
 		nvmlCleanup()
 		os.Exit(1)
 	}()
 
-	runMonitoringLoop(config, managedByIndex, count, fanCounts, prevFanSpeeds, holdTracker, stopChan)
+	runMonitoringLoop(config, state, stopChan)
 
 	// Note: power limits are intentionally NOT reset on shutdown.
-	resetFansToAuto(managedByIndex, fanCounts)
+	resetFansToAuto(state)
 
 	log.Println("INFO: Graceful shutdown complete.")
 	return 0
