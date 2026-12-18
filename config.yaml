@@ -27,6 +27,7 @@ gpus:
     curve: step
     min-fan-speed: 0
     min-hold-s: 0
+    min-hold-w: 0
     temperature-ranges: *ranges
   - uuid: GPU-REPLACE-ME02...
     critical-temp: 90

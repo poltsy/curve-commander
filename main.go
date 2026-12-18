@@ -46,8 +46,12 @@ type Config struct {
 // Only GPUs listed here by UUID are ever managed; every other card is left
 // entirely to the driver.
 type GPUConfig struct {
-	UUID              string             `yaml:"uuid"`
-	MinHoldTime       int                `yaml:"min-hold-s"`
+	UUID        string `yaml:"uuid"`
+	MinHoldTime int    `yaml:"min-hold-s"`
+	// MinHoldW is the minimum board-power drop, in watts, from the level at
+	// the last fan-speed raise that must be observed before a decrease is
+	// allowed.
+	MinHoldW          int                `yaml:"min-hold-w"`
 	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges"`
 	CriticalTemp      int                `yaml:"critical-temp"`
 	// ShutdownTemp is the lowest hardware shutdown threshold NVML reported for
@@ -367,6 +371,11 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 	if g.MinHoldTime < 0 {
 		log.Printf("WARN: %s: min-hold-s is negative, clamping to 0 (hold disabled).", prefix)
 		g.MinHoldTime = 0
+	}
+
+	if g.MinHoldW < 0 {
+		log.Printf("WARN: %s: min-hold-w is negative, clamping to 0 (power gate disabled).", prefix)
+		g.MinHoldW = 0
 	}
 
 	if g.MinFanSpeed < 0 || g.MinFanSpeed > 100 {
@@ -882,34 +891,115 @@ func killGPUProcesses(device nvml.Device, deviceIdx int) {
 	}
 }
 
-// speedHoldTracker enforces a minimum hold time on fan speed decreases: once
-// a fan speed is raised, drops are suppressed for at least that GPU's
-// per-device min-hold-s.
+// speedHoldTracker gates fan speed decreases two ways: a minimum hold time
+// (min-hold-s) since the last raise, and optionally a minimum board-power drop
+// (min-hold-w) from the level the last raise served. Stable power means stable
+// heat: dropping the fan speed would only make temperature climb again, so the
+// drop waits until the load has actually gone away.
 type speedHoldTracker struct {
 	minHold   []time.Duration // per device index; 0 disables the hold
+	minHoldW  []int           // per device index; 0 disables the power gate
 	lastRaise [][]time.Time   // [device][fan]; zero value = never raised
+	// curPower[i] is the latest average board power for device i in watts, or
+	// -1 when unknown (no reading yet, unreadable, or counter reset). The
+	// power gate only ever blocks on a known value.
+	curPower []int
+	// powerAtRaise[i] is the board power in watts recorded when device i's
+	// speed was last raised with a known power reading; 0 = no such raise yet.
+	powerAtRaise []int
 }
 
-func newSpeedHoldTracker(minHoldSeconds []int, count int, fanCounts []int) *speedHoldTracker {
+func newSpeedHoldTracker(minHoldSeconds []int, minHoldW []int, count int, fanCounts []int) *speedHoldTracker {
 	lastRaise := make([][]time.Time, count)
 	minHold := make([]time.Duration, count)
+	holdW := make([]int, count)
+	curPower := make([]int, count)
+	powerAtRaise := make([]int, count)
+	for i := range curPower {
+		curPower[i] = -1 // unknown until the first power reading
+	}
+	copy(holdW, minHoldW) // nil or short input leaves the gate disabled
 	for i := 0; i < count; i++ {
 		lastRaise[i] = make([]time.Time, fanCounts[i])
 		minHold[i] = time.Duration(minHoldSeconds[i]) * time.Second
 	}
-	return &speedHoldTracker{minHold: minHold, lastRaise: lastRaise}
+	return &speedHoldTracker{minHold: minHold, minHoldW: holdW, lastRaise: lastRaise, curPower: curPower, powerAtRaise: powerAtRaise}
 }
 
-// Raises always pass through and reset the hold window; drops are allowed once the window has elapsed.
+// setPower records device i's latest average board power in watts; known=false
+// marks it unknown, which disables the power gate for that device.
+func (t *speedHoldTracker) setPower(deviceIdx, watts int, known bool) {
+	if known {
+		t.curPower[deviceIdx] = watts
+	} else {
+		t.curPower[deviceIdx] = -1
+	}
+}
+
+// Raises always pass through and reset the hold window; drops are allowed once
+// the window has elapsed and, when min-hold-w is set, once board power has
+// dropped by at least that many watts from the level the last raise served.
 func (t *speedHoldTracker) resolve(deviceIdx, fanIdx, prevSpeed, proposed int, now time.Time) int {
 	if proposed > prevSpeed {
 		t.lastRaise[deviceIdx][fanIdx] = now
+		if t.curPower[deviceIdx] >= 0 {
+			t.powerAtRaise[deviceIdx] = t.curPower[deviceIdx]
+		}
 		return proposed
 	}
 	if proposed < prevSpeed && t.minHold[deviceIdx] > 0 && now.Sub(t.lastRaise[deviceIdx][fanIdx]) < t.minHold[deviceIdx] {
 		return prevSpeed
 	}
+	// min-hold-w: hold the raised speed while power stays at the level that
+	// needed it; only a real load drop (>= min-hold-w watts) releases it.
+	if proposed < prevSpeed && t.minHoldW[deviceIdx] > 0 && t.curPower[deviceIdx] >= 0 && t.powerAtRaise[deviceIdx] > 0 &&
+		t.powerAtRaise[deviceIdx]-t.curPower[deviceIdx] < t.minHoldW[deviceIdx] {
+		return prevSpeed
+	}
 	return proposed
+}
+
+// energyState tracks NVML's cumulative energy counter (mJ) for one device so
+// each cycle can derive the average board power over the elapsed interval.
+type energyState struct {
+	mJ    uint64
+	at    time.Time
+	known bool
+}
+
+// energyStates is sized in run(); only accessed from the monitoring loop's
+// goroutine.
+var energyStates []energyState
+
+// cyclePowerW returns the average board power in watts over the interval since
+// the previous call for this device, derived from NVML's cumulative energy
+// counter. The first call establishes a baseline and reports unknown; a counter
+// that went backwards (driver reload) is re-baselined and also reports unknown.
+// Unknown means the min-hold-w gate must not block.
+func cyclePowerW(deviceIdx int, device nvml.Device) (int, bool) {
+	e, ret := device.GetTotalEnergyConsumption()
+	if ret != nvml.SUCCESS {
+		dedupedLog.logf("WARN: GPU %d: energy counter unavailable (%s); min-hold-w gate inactive.", deviceIdx, nvml.ErrorString(ret))
+		return 0, false
+	}
+	now := time.Now()
+	st := &energyStates[deviceIdx]
+	if !st.known {
+		st.mJ, st.at, st.known = e, now, true
+		return 0, false
+	}
+	if e < st.mJ {
+		dedupedLog.logf("WARN: GPU %d: energy counter went backwards (%d -> %d mJ); re-baselining.", deviceIdx, st.mJ, e)
+		st.mJ, st.at = e, now
+		return 0, false
+	}
+	deltaMJ := e - st.mJ
+	secs := now.Sub(st.at).Seconds()
+	st.mJ, st.at = e, now
+	if secs <= 0 {
+		return 0, false
+	}
+	return int(math.Round(float64(deltaMJ) / 1000 / secs)), true
 }
 
 // nvmlMu serializes NVML access between the monitoring loop and the
@@ -1049,6 +1139,11 @@ func processDevices(config Config, managedByIndex []int, count int, fanCounts []
 			floorAuto[i] = false
 			forceUpdate = true
 			dedupedLog.logf("INFO: GPU %d back at or above floor-temperature (%d°C): resuming manual fan control.", i, g.FloorTemperature)
+		}
+
+		if g.MinHoldW > 0 {
+			watts, known := cyclePowerW(i, device)
+			hold.setPower(i, watts, known)
 		}
 
 		for fanIdx := 0; fanIdx < fanCounts[i]; fanIdx++ {
@@ -1322,6 +1417,12 @@ gpus:
     # Seconds a raised fan speed is held before the daemon is allowed to lower
     # it again, increases always apply. Default 0.
     min-hold-s: 0
+    # Minimum board power drop, in watts, from the level at the last raise that
+    # must be observed before a decrease is allowed. Stable power holds the
+    # raised speed indefinitely, to prevent sawtoothing with min-hold-s.
+    # Needs NVML's energy counter; falls back to time-only holds when unavailable.
+    # Default 0.
+    min-hold-w: 0
     # Ordered ranges mapping temperature to fan speed. No gaps; each starts
     # where the previous one ends, the first at floor-temperature. The last
     # range is unbounded above. In eased modes each range is a control point
@@ -1550,20 +1651,27 @@ func run() int {
 	reconcileCriticalTemp(&config, managedByIndex)
 
 	criticalActive = make([]bool, count)
+	energyStates = make([]energyState, count)
 
 	applyPowerLimit(config, managedByIndex)
 
-	// min-hold-s is per GPU: build the per-device slice the tracker wants.
+	// min-hold-s and min-hold-w are per GPU: build the per-device slices the
+	// tracker wants.
 	minHold := make([]int, count)
+	minHoldW := make([]int, count)
 	for i, j := range managedByIndex {
 		if j >= 0 {
 			minHold[i] = config.GPUs[j].MinHoldTime
+			minHoldW[i] = config.GPUs[j].MinHoldW
 			if config.GPUs[j].MinHoldTime > 0 {
 				dedupedLog.logf("INFO: Fan speed decreases on GPU %d are held for at least %d second(s) after each raise.", i, config.GPUs[j].MinHoldTime)
 			}
+			if config.GPUs[j].MinHoldW > 0 {
+				dedupedLog.logf("INFO: Fan speed decreases on GPU %d also require board power to drop at least %d W from the last raise.", i, config.GPUs[j].MinHoldW)
+			}
 		}
 	}
-	holdTracker := newSpeedHoldTracker(minHold, count, fanCounts)
+	holdTracker := newSpeedHoldTracker(minHold, minHoldW, count, fanCounts)
 
 	hasControllableFans := false
 	for i, j := range managedByIndex {

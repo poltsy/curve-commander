@@ -1121,7 +1121,7 @@ gpus:
 
 func TestSpeedHoldTracker_Disabled(t *testing.T) {
 	// min-hold-s = 0 (default): every proposal passes through, unchanged behavior.
-	tracker := newSpeedHoldTracker([]int{0}, 1, []int{2})
+	tracker := newSpeedHoldTracker([]int{0}, nil, 1, []int{2})
 	base := time.Now()
 
 	if got := tracker.resolve(0, 0, 30, 70, base); got != 70 {
@@ -1133,7 +1133,7 @@ func TestSpeedHoldTracker_Disabled(t *testing.T) {
 }
 
 func TestSpeedHoldTracker_DropSuppressedWithinWindow(t *testing.T) {
-	tracker := newSpeedHoldTracker([]int{60}, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{60}, nil, 1, []int{1})
 	base := time.Now()
 
 	if got := tracker.resolve(0, 0, 30, 70, base); got != 70 {
@@ -1152,7 +1152,7 @@ func TestSpeedHoldTracker_DropSuppressedWithinWindow(t *testing.T) {
 }
 
 func TestSpeedHoldTracker_RaiseResetsWindow(t *testing.T) {
-	tracker := newSpeedHoldTracker([]int{60}, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{60}, nil, 1, []int{1})
 	base := time.Now()
 
 	tracker.resolve(0, 0, 30, 70, base)                      // raise to 70 at t=0
@@ -1175,7 +1175,7 @@ func TestSpeedHoldTracker_OscillationHoldsHighSpeed(t *testing.T) {
 
 	// With a hold larger than the whole simulation, the fan stays pinned at
 	// the raised speed: no drop is ever allowed.
-	tracker := newSpeedHoldTracker([]int{3600}, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{3600}, nil, 1, []int{1})
 	speed := 30
 	base := time.Now()
 	for cycle := 0; cycle < 20; cycle++ {
@@ -1192,7 +1192,7 @@ func TestSpeedHoldTracker_OscillationHoldsHighSpeed(t *testing.T) {
 
 	// With a 60s hold and a 60s oscillation period, drops still happen but
 	// never closer together than the hold window: record drop times.
-	tracker2 := newSpeedHoldTracker([]int{60}, 1, []int{1})
+	tracker2 := newSpeedHoldTracker([]int{60}, nil, 1, []int{1})
 	speed = 30
 	var dropTimes []time.Time
 	for cycle := 0; cycle < 40; cycle++ {
@@ -1218,14 +1218,14 @@ func TestSpeedHoldTracker_OscillationHoldsHighSpeed(t *testing.T) {
 func TestSpeedHoldTracker_FirstDropAllowed(t *testing.T) {
 	// A fan that was never raised (zero-value timestamp) allows drops immediately,
 	// even with a hold configured. The initial state must not be pinned.
-	tracker := newSpeedHoldTracker([]int{3600}, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{3600}, nil, 1, []int{1})
 	if got := tracker.resolve(0, 0, 70, 40, time.Now()); got != 40 {
 		t.Errorf("first drop: got %d, want 40", got)
 	}
 }
 
 func TestSpeedHoldTracker_PerFanIndependent(t *testing.T) {
-	tracker := newSpeedHoldTracker([]int{60}, 1, []int{2})
+	tracker := newSpeedHoldTracker([]int{60}, nil, 1, []int{2})
 	base := time.Now()
 
 	tracker.resolve(0, 0, 30, 70, base) // raise fan 0 only
@@ -1249,6 +1249,66 @@ func TestSpeedHoldTracker_PerFanIndependent(t *testing.T) {
 	}
 }
 
+func TestSpeedHoldTracker_PowerGateBlocksStableLoad(t *testing.T) {
+	// min-hold-w: 20 W. A raise at t=0 stamps the power level; while power
+	// stays within 20 W of that level, drops are held even after min-hold-s
+	// has elapsed.
+	tracker := newSpeedHoldTracker([]int{60}, []int{20}, 1, []int{1})
+	base := time.Now()
+
+	tracker.setPower(0, 150, true)
+	tracker.resolve(0, 0, 30, 70, base) // raise at t=0 stamps powerAtRaise=150
+
+	// Hold time elapsed but power unchanged: drop is held by the power gate.
+	if got := tracker.resolve(0, 0, 70, 40, base.Add(120*time.Second)); got != 70 {
+		t.Errorf("drop with stable power: got %d, want 70 (held by min-hold-w)", got)
+	}
+	// A drop smaller than the threshold is still held.
+	tracker.setPower(0, 135, true) // 15 W below the raise level, threshold is 20
+	if got := tracker.resolve(0, 0, 70, 40, base.Add(120*time.Second)); got != 70 {
+		t.Errorf("drop with 15 W power drop: got %d, want 70 (held)", got)
+	}
+	// A drop of at least the threshold releases it.
+	tracker.setPower(0, 130, true) // exactly 20 W below
+	if got := tracker.resolve(0, 0, 70, 40, base.Add(120*time.Second)); got != 40 {
+		t.Errorf("drop with 20 W power drop: got %d, want 40", got)
+	}
+}
+
+func TestSpeedHoldTracker_PowerGateUnknownPowerAllowsDrop(t *testing.T) {
+	// Power never becomes known (counter unsupported or unreadable): the gate
+	// must stay out of the way, leaving time-only behavior.
+	tracker := newSpeedHoldTracker([]int{0}, []int{20}, 1, []int{1})
+	base := time.Now()
+
+	tracker.setPower(0, 0, false)
+	tracker.resolve(0, 0, 30, 70, base) // raise with unknown power
+
+	if got := tracker.resolve(0, 0, 70, 40, base.Add(time.Second)); got != 40 {
+		t.Errorf("drop with unknown power: got %d, want 40", got)
+	}
+}
+
+func TestSpeedHoldTracker_PowerGateRaiseBeforeFirstReading(t *testing.T) {
+	// A raise that happens before any power reading must not arm the gate with
+	// a bogus baseline (the "hold forever at idle" trap): powerAtRaise stays 0,
+	// so drops pass until a raise occurs with a known power level.
+	tracker := newSpeedHoldTracker([]int{0}, []int{20}, 1, []int{1})
+	base := time.Now()
+
+	tracker.resolve(0, 0, 30, 70, base) // raise before any power reading
+	tracker.setPower(0, 27, true)       // first reading arrives later
+
+	if got := tracker.resolve(0, 0, 70, 40, base.Add(time.Second)); got != 40 {
+		t.Errorf("drop after raise-without-power: got %d, want 40", got)
+	}
+	// A subsequent raise with known power arms the gate.
+	tracker.resolve(0, 0, 30, 70, base.Add(2*time.Second))
+	if got := tracker.resolve(0, 0, 70, 40, base.Add(3*time.Second)); got != 70 {
+		t.Errorf("drop with stable power after armed raise: got %d, want 70", got)
+	}
+}
+
 func TestHysteresisHoldInteraction(t *testing.T) {
 	// Drives the same composition the monitoring loop uses: hysteresis
 	// proposes against the *applied* speed, then the hold tracker gates drops.
@@ -1256,7 +1316,7 @@ func TestHysteresisHoldInteraction(t *testing.T) {
 	// Ranges (standardRanges): [0,40)->30, [40,60)->40, hysteresis 3 each.
 	// Hold window: 60s; cycle: 30s.
 	ranges := standardRanges()
-	tracker := newSpeedHoldTracker([]int{60}, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{60}, nil, 1, []int{1})
 	base := time.Now()
 
 	applied := 30 // initial fan speed
@@ -1298,6 +1358,65 @@ gpus:
 	}
 	if config.GPUs[0].MinHoldTime != 0 {
 		t.Errorf("MinHoldTime = %d, want 0 (disabled by default)", config.GPUs[0].MinHoldTime)
+	}
+}
+
+func TestLoadConfiguration_MinHoldWSet(t *testing.T) {
+	content := `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    min-hold-w: 20
+    temperature-ranges:
+      - max: 100
+        fan: 50
+        hysteresis: 3`
+	configPath := createTempConfig(t, content)
+
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.GPUs[0].MinHoldW != 20 {
+		t.Errorf("MinHoldW = %d, want 20", config.GPUs[0].MinHoldW)
+	}
+}
+
+func TestLoadConfiguration_MinHoldWDefault(t *testing.T) {
+	content := `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    temperature-ranges:
+      - max: 100
+        fan: 50
+        hysteresis: 3`
+	configPath := createTempConfig(t, content)
+
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.GPUs[0].MinHoldW != 0 {
+		t.Errorf("MinHoldW = %d, want 0 (disabled by default)", config.GPUs[0].MinHoldW)
+	}
+}
+
+func TestLoadConfiguration_MinHoldWNegative(t *testing.T) {
+	content := `update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    min-hold-w: -10
+    temperature-ranges:
+      - max: 100
+        fan: 50
+        hysteresis: 3`
+	configPath := createTempConfig(t, content)
+
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.GPUs[0].MinHoldW != 0 {
+		t.Errorf("MinHoldW = %d, want 0 (clamped from negative)", config.GPUs[0].MinHoldW)
 	}
 }
 
