@@ -200,7 +200,7 @@ gpus:
 nvidia-fan-control --list-gpus
 ```
 
-Prints each GPU's device index, name, UUID, fan count, current temperature and supported power-limit range, then exits. Use it to find the UUIDs for your `gpus:` entries.
+Prints each GPU's device index, name, UUID, fan count, current temperature, cumulative board energy (J and kWh since driver load) and supported power-limit range, then exits. Use it to find the UUIDs for your `gpus:` entries.
 
 ### Validating and previewing a config (`--read-config`)
 

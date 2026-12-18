@@ -1368,7 +1368,8 @@ const usageText = `usage: nvidia-fan-control [--list-gpus | --write-config | --r
 
   (no flags)         run the daemon; reads config.yaml from the working directory
   --list-gpus        print each GPU's device index, name, UUID, fan count,
-                     temperature and supported power-limit range, then exit.
+                     temperature, energy counter and supported power-limit
+                     range, then exit.
   -w, --write-config print a fully commented template config.yaml to stdout
                      with one entry per detected GPU, UUIDs filled in from this
                      system; redirect it to a file, e.g. > config.yaml.
@@ -1606,6 +1607,15 @@ func printGPUSummary(idx int) {
 		fmt.Printf("  temperature: %d\u00b0C\n", temp)
 	} else {
 		fmt.Printf("  temperature: unavailable (%s)\n", nvml.ErrorString(ret))
+	}
+
+	// NVML reports the cumulative board energy counter in mJ; it resets when
+	// the driver reloads.
+	if e, ret := device.GetTotalEnergyConsumption(); ret == nvml.SUCCESS {
+		joules := float64(e) / 1000
+		fmt.Printf("  energy:      %.0f J (%.4f kWh) since driver load\n", joules, joules/3.6e6)
+	} else {
+		fmt.Printf("  energy:      unavailable (%s)\n", nvml.ErrorString(ret))
 	}
 
 	minMW, maxMW, ret := nvml.DeviceGetPowerManagementLimitConstraints(device)
