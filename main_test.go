@@ -1443,6 +1443,8 @@ gpus:
 }
 
 func TestLoadConfiguration_MinHoldWNegative(t *testing.T) {
+	// A negative value is the user thinking of the power *drop*; the gate
+	// only cares about magnitude, so the sign is ignored, not the value zeroed.
 	content := `update-ms: 5
 gpus:
   - uuid: GPU-test-0001
@@ -1457,8 +1459,8 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].MinHoldW != 0 {
-		t.Errorf("MinHoldW = %d, want 0 (clamped from negative)", config.GPUs[0].MinHoldW)
+	if config.GPUs[0].MinHoldW != 10 {
+		t.Errorf("MinHoldW = %d, want 10 (sign ignored, magnitude used)", config.GPUs[0].MinHoldW)
 	}
 }
 
@@ -2038,23 +2040,16 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 		}
 	})
 
-	t.Run("floor above every range's max consumes them all", func(t *testing.T) {
-		// Valid, if degenerate: firmware owns the fans until critical-temp.
-		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: 200\n"+rangesYAML))
-		if err != nil {
-			t.Fatalf("loadConfiguration failed: %v", err)
-		}
-		if got := len(config.GPUs[0].TemperatureRanges); got != 0 {
-			t.Errorf("kept %d ranges, want 0 (floor consumed them all)", got)
-		}
-		if got := config.GPUs[0].FloorTemperature; got != 200 {
-			t.Errorf("FloorTemperature = %d, want 200 (stays as configured)", got)
+	t.Run("floor above every range's max is rejected", func(t *testing.T) {
+		// The floor is a gate, not a range filter: a range whose max the
+		// floor meets or exceeds could never be consulted (temps below the
+		// floor get AUTO), so this is a config mistake, rejected not trimmed.
+		if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: 200\n"+rangesYAML)); err == nil {
+			t.Error("expected error for floor above every range's max, got nil")
 		}
 	})
 
-	t.Run("floor consumes every range it overlaps", func(t *testing.T) {
-		// Ranges 40/60/80 with floor 50: the 40 band is consumed, the floor
-		// stays as configured and becomes the first surviving range's min.
+	t.Run("floor at or above the first range's max is rejected", func(t *testing.T) {
 		threeRanges := `    temperature-ranges:
       - max: 40
         fan: 30
@@ -2062,27 +2057,12 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
         fan: 40
       - max: 80
         fan: 70`
-		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: 50\n"+threeRanges))
-		if err != nil {
-			t.Fatalf("loadConfiguration failed: %v", err)
-		}
-		if got := len(config.GPUs[0].TemperatureRanges); got != 2 {
-			t.Fatalf("kept %d ranges, want 2 (the 40 band consumed)", got)
-		}
-		if got := config.GPUs[0].TemperatureRanges[0].MinTemperature; got != 50 {
-			t.Errorf("first surviving range MinTemperature = %d, want 50 (the floor)", got)
-		}
-
-		// Floor 65 consumes both the 40 and 60 bands.
-		config, err = loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: 65\n"+threeRanges))
-		if err != nil {
-			t.Fatalf("loadConfiguration failed: %v", err)
-		}
-		if got := len(config.GPUs[0].TemperatureRanges); got != 1 {
-			t.Fatalf("kept %d ranges, want 1 (the 40 and 60 bands consumed)", got)
-		}
-		if got := config.GPUs[0].TemperatureRanges[0].MinTemperature; got != 65 {
-			t.Errorf("surviving range MinTemperature = %d, want 65 (the floor)", got)
+		// Floor 50 meets or exceeds the first range's max (40); floor 65
+		// likewise. Both are rejected rather than silently trimmed.
+		for _, floor := range []int{50, 65} {
+			if _, err := loadConfiguration(createTempConfig(t, fmt.Sprintf("update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: %d\n", floor)+threeRanges)); err == nil {
+				t.Errorf("floor %d: expected error for floor at/above the first range's max, got nil", floor)
+			}
 		}
 	})
 }
@@ -2107,7 +2087,7 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 		}
 	})
 
-	t.Run("critical at or below the first range's max warns that later ranges are unreachable", func(t *testing.T) {
+	t.Run("critical at or below the first range's max warns that later ranges are unreachable (step only)", func(t *testing.T) {
 		out := captureLogOutput(t, func() {
 			if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\n"+rangesYAML)); err != nil {
 				t.Fatalf("loadConfiguration failed: %v", err)
@@ -2118,16 +2098,28 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 		}
 	})
 
-	t.Run("floor at or above critical warns that no configured speed is ever commanded", func(t *testing.T) {
-		// floor 50 stays as configured (below the first range's max 60);
-		// critical 30 sits below the floor, so nothing is ever manually commanded.
-		out := captureLogOutput(t, func() {
-			if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\n    floor-temperature: 50\n"+rangesYAML)); err != nil {
-				t.Fatalf("loadConfiguration failed: %v", err)
+	t.Run("the same config in an eased mode does not warn: every range stays reachable", func(t *testing.T) {
+		for _, curve := range []string{"ramp", "scurve", "gcurve"} {
+			out := captureLogOutput(t, func() {
+				if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    curve: "+curve+"\n    critical-temp: 30\n"+rangesYAML)); err != nil {
+					t.Fatalf("loadConfiguration failed: %v", err)
+				}
+			})
+			if strings.Contains(out, "later ranges are unreachable") {
+				t.Errorf("curve %s: unexpected unreachable-ranges warning, got: %s", curve, out)
 			}
-		})
-		if !strings.Contains(out, "never commands a configured speed") {
-			t.Errorf("expected floor-vs-critical warning, got: %s", out)
+		}
+	})
+
+	t.Run("floor at or above critical is rejected", func(t *testing.T) {
+		// floor >= critical makes every range-managed temperature already
+		// critical (emergency 100%): the ranges are unreachable, so reject
+		// instead of warning.
+		if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\n    floor-temperature: 30\n"+rangesYAML)); err == nil {
+			t.Error("expected error for floor at or above critical, got nil")
+		}
+		if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\n    floor-temperature: 20\n"+rangesYAML)); err != nil {
+			t.Fatalf("floor below critical must stay valid: %v", err)
 		}
 	})
 }

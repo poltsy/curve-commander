@@ -92,10 +92,10 @@ type GPUConfig struct {
 	// FloorTemperature is the lowest temperature the daemon manages. Below
 	// it, fan policy is left at driver/firmware control (AUTO) and the
 	// daemon only watches the temperature; at or above it, normal range
-	// logic (step or curve) takes over. Every range whose max the floor
-	// meets or exceeds is consumed entirely. Defaults to 0, which disables
-	// the feature: NVML cannot report sub-zero temperatures, so nothing
-	// would ever fall below a 0 °C floor.
+	// logic (step or curve) takes over. Ranges are only consulted at or
+	// above the floor, so validation requires every range's max to exceed
+	// it. Defaults to 0, which disables the feature: NVML cannot report
+	// sub-zero temperatures, so nothing would ever fall below a 0 °C floor.
 	FloorTemperature int `yaml:"floor-temperature"`
 }
 
@@ -395,9 +395,10 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 		g.MinHoldTime = 0
 	}
 
+	// the power gate only cares about magnitude, so the sign is ignored
 	if g.MinHoldW < 0 {
-		log.Printf("WARN: %s: min-hold-w is negative, clamping to 0 (power gate disabled).", prefix)
-		g.MinHoldW = 0
+		log.Printf("INFO: %s: min-hold-w is negative (%d); using its magnitude %d.", prefix, g.MinHoldW, -g.MinHoldW)
+		g.MinHoldW = -g.MinHoldW
 	}
 
 	if g.MinFanSpeed < 0 || g.MinFanSpeed > 100 {
@@ -433,20 +434,11 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 		log.Printf("WARN: %s: floor-temperature is negative, clamping to %d.", prefix, firstRangeFloorC)
 		g.FloorTemperature = firstRangeFloorC
 	}
-	// Every range the floor overlaps is consumed. Only leading ranges can
-	// be consumed this way; a later range still at or below the previous
-	// range's max is an ordering error, rejected in the loop below.
-	consumed := 0
-	for consumed < len(g.TemperatureRanges) && g.TemperatureRanges[consumed].MaxTemperature <= g.FloorTemperature {
-		consumed++
-	}
-	if consumed > 0 {
-		log.Printf("WARN: %s: floor-temperature (%d) consumes %d range(s) whose max it meets or exceeds: those temperatures are left entirely to driver/firmware control.", prefix, g.FloorTemperature, consumed)
-		g.TemperatureRanges = g.TemperatureRanges[consumed:]
-	}
-
 	// Ranges can't have gaps: each range starts where the previous one ends
 	// and the first starts at floor-temperature, so configs only need max.
+	// The check below also rejects a floor at or above the first range's max:
+	// such a range could never be consulted (temps below the floor get AUTO),
+	// so it is a config mistake, not something to silently trim.
 	floor := g.FloorTemperature
 	for i := range g.TemperatureRanges {
 		r := &g.TemperatureRanges[i]
@@ -474,13 +466,16 @@ func validateGPUConfig(g *GPUConfig, idx int) error {
 		log.Printf("INFO: %s: critical-temp not set, defaulting to %d°C.", prefix, g.CriticalTemp)
 	}
 
-	// Degenerate-but-valid configurations are warned about, not rejected: the
-	// daemon still runs, it just can never reach the later ranges.
-	if len(g.TemperatureRanges) > 0 && g.CriticalTemp <= g.TemperatureRanges[0].MaxTemperature {
-		log.Printf("WARN: %s: critical-temp (%d°C) is at or below the first range's max (%d°C): any temperature hot enough for a later range is critical first, so fans run at the first range's speed below critical-temp and 100%% at or above it: later ranges are unreachable.", prefix, g.CriticalTemp, g.TemperatureRanges[0].MaxTemperature)
+	// Degenerate-but-valid, warned about rather than rejected: step mode only.
+	// There, critical-temp at or below the first range's max makes later
+	// ranges unreachable; in eased modes speed is a pure function of
+	// temperature, so every range stays reachable and critical merely caps
+	// the top. (Ranges are known non-empty: validated above.)
+	if g.Curve == "step" && g.CriticalTemp <= g.TemperatureRanges[0].MaxTemperature {
+		log.Printf("WARN: %s: critical-temp (%d°C) is at or below the first range's max (%d°C): later ranges are unreachable.", prefix, g.CriticalTemp, g.TemperatureRanges[0].MaxTemperature)
 	}
 	if g.FloorTemperature >= g.CriticalTemp {
-		log.Printf("WARN: %s: floor-temperature (%d°C) is at or above critical-temp (%d°C): the daemon never commands a configured speed: firmware control below the floor, emergency 100%% at or above critical-temp.", prefix, g.FloorTemperature, g.CriticalTemp)
+		return fmt.Errorf("%s: floor-temperature (%d°C) must be below critical-temp (%d°C).", prefix, g.FloorTemperature, g.CriticalTemp)
 	}
 
 	return nil
