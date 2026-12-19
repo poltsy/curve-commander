@@ -152,8 +152,17 @@ if [[ "$FRESH_CONFIG" -eq 1 ]]; then
     echo "  3. Watch it work:"
     echo "         journalctl -u nvidia-fan-control.service -f"
 else
-    echo "==> Enabling and starting nvidia-fan-control service..."
-    systemctl enable --now nvidia-fan-control.service
+    echo "==> Enabling and (re)starting nvidia-fan-control service..."
+    # Clear any failed state first: the unit has a start limit, and once it
+    # trips, systemd refuses starts until this is reset.
+    systemctl reset-failed nvidia-fan-control.service 2>/dev/null || true
+    # Restart only if it was already running, so `enable --now` doesn't
+    # start it just to immediately restart it on first start.
+    if systemctl is-active --quiet nvidia-fan-control.service; then
+        systemctl restart nvidia-fan-control.service
+    else
+        systemctl enable --now nvidia-fan-control.service
+    fi
     echo ""
     echo "==> Service status:"
     # `systemctl status` exits non-zero for a failed/inactive unit; the
