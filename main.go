@@ -263,7 +263,7 @@ func getFanSpeedForTemperature(temp, prevSpeed int, ranges []TemperatureRange) i
 
 func setupLogging() {
 	log.SetOutput(os.Stderr)
-	log.SetFlags(log.LstdFlags | log.Lshortfile)
+	log.SetFlags(0)
 	log.Println("INFO: Logging setup complete (journald).")
 }
 
