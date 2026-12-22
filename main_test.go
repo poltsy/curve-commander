@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -17,14 +18,40 @@ import (
 // The --write-config template is hand-written YAML: this guards that it stays
 // a config the daemon actually accepts (parsing + validation + defaults).
 func TestWriteConfigTemplateRoundTrip(t *testing.T) {
-	text := renderConfigTemplate([]string{"GPU-test-01", "GPU-test-02"})
+	// The temp-less device exercises the template's source fallback: the
+	// guessed source must still be syntactically valid YAML.
+	hwmon := []pwmFanDevice{
+		{Name: "it8686_80060607", Channels: []int{1, 4}, TempFile: "temp1_input"},
+		{Name: "pwmless", Channels: []int{2}, TempFile: ""},
+	}
+	// The last card has an unknown fan count (0): its example falls back.
+	cards := []gpuCardInfo{
+		{UUID: "GPU-test-01", FanCount: 2},
+		{UUID: "GPU-test-02", FanCount: 3},
+		{UUID: "GPU-test-03", FanCount: 0},
+	}
+	text := renderConfigTemplate(cards, hwmon)
 
 	// Every detected GPU must appear, exactly once, as a real entry.
-	if got := strings.Count(text, "uuid: GPU-test-01"); got != 1 {
+	if got := strings.Count(text, "- gpu: GPU-test-01"); got != 1 {
 		t.Fatalf("template contains %d entries for the first UUID, want 1", got)
 	}
-	if !strings.Contains(text, "uuid: GPU-test-02") {
+	if !strings.Contains(text, "- gpu: GPU-test-02") {
 		t.Fatal("template is missing the second UUID entry")
+	}
+	// The fan-offset example must carry one value per detected fan.
+	if !strings.Contains(text, "# fan-offset: [-1, 4]\n") {
+		t.Fatal("2-fan card should get the generic [-1, 4] fan-offset example")
+	}
+	if !strings.Contains(text, "# fan-offset: [-1, 4, -1]") {
+		t.Fatal("3-fan card is missing its per-fan fan-offset example")
+	}
+	// Every detected pwm hwmon device must appear, with its channels and source.
+	if got := strings.Count(text, "- hwmon: it8686_80060607"); got != 1 {
+		t.Fatalf("template contains %d entries for the hwmon device, want 1", got)
+	}
+	if !strings.Contains(text, "source: it8686_80060607:temp1_input") {
+		t.Fatal("template is missing the hwmon source line")
 	}
 
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -35,13 +62,87 @@ func TestWriteConfigTemplateRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rendered template failed to load: %v\n%s", err, text)
 	}
-	if config.TimeToUpdate != 1000 || config.SensorSamples != 1 || len(config.GPUs) != 2 || len(config.GPUs[0].TemperatureRanges) != 4 {
+	if config.TimeToUpdate != 1000 || config.SensorSamples != 1 || len(config.Fans) != 5 || len(config.Fans[0].TemperatureRanges) != 4 {
 		t.Fatalf("unexpected template config: %+v", config)
 	}
 	// The commented-out hysteresis overrides must default to inheriting the
 	// plain hysteresis, not to nil-broken behavior.
-	if got := config.GPUs[0].TemperatureRanges[0].hysteresisUp(); got != 3 {
+	if got := config.Fans[0].TemperatureRanges[0].hysteresisUp(); got != 3 {
 		t.Fatalf("hysteresisUp() = %d, want 3", got)
+	}
+	// The hwmon entries carry their detected channels and addressable source.
+	if f := config.Fans[3]; f.Hwmon == nil || *f.Hwmon != "it8686_80060607" || !reflect.DeepEqual(f.Channels, []int{1, 4}) {
+		t.Fatalf("hwmon fans[3] = %+v, want it8686_80060607 channels [1 4]", f)
+	}
+	if f := config.Fans[4]; f.Hwmon == nil || *f.Hwmon != "pwmless" || !reflect.DeepEqual(f.Channels, []int{2}) {
+		t.Fatalf("hwmon fans[4] = %+v, want pwmless channels [2]", f)
+	}
+}
+
+// The --write-config hwmon scan must count only real pwmN control files and
+// only devices that expose them: pwm1_enable/_mode/_freq are not channels,
+// temp-only devices are skipped, duplicate names collapse to the first.
+func TestFindHwmonPWMDevices_FakeTree(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(dirname, name string, files ...string) {
+		sub := filepath.Join(dir, dirname)
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", sub, err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "name"), []byte(name+"\n"), 0o644); err != nil {
+			t.Fatalf("writing name: %v", err)
+		}
+		for _, f := range files {
+			if err := os.WriteFile(filepath.Join(sub, f), []byte("0\n"), 0o644); err != nil {
+				t.Fatalf("writing %s: %v", f, err)
+			}
+		}
+	}
+	// SuperIO-like: out-of-order channels, decoys that must not count, temps.
+	mk("hwmon0", "it8686_80060607",
+		"pwm2", "pwm1", "pwm1_enable", "pwm1_mode", "pwm2_freq", "pwm1_auto_point1_temp",
+		"temp1_input", "temp3_input", "temp1_label", "fan1_input")
+	// Temp-only device (jc42-like): no pwm files, must be skipped.
+	mk("hwmon1", "jc42-i2c-0", "temp1_input")
+	// Nameless device with pwm files: can never be addressed, must be skipped.
+	mk("hwmon2", "", "pwm1")
+	// Duplicate name of hwmon0: collapsed to the first directory.
+	mk("hwmon3", "it8686_80060607", "pwm1")
+
+	devices := findHwmonPWMDevices(dir)
+	if len(devices) != 1 {
+		t.Fatalf("findHwmonPWMDevices = %+v, want exactly the one pwm device", devices)
+	}
+	dev := devices[0]
+	if dev.Name != "it8686_80060607" {
+		t.Errorf("Name = %q", dev.Name)
+	}
+	if !reflect.DeepEqual(dev.Channels, []int{1, 2}) {
+		t.Errorf("Channels = %v, want sorted [1 2]", dev.Channels)
+	}
+	if dev.TempFile != "temp1_input" {
+		t.Errorf("TempFile = %q, want the lowest-numbered tempN_input", dev.TempFile)
+	}
+
+	// A missing class path yields no devices, not a panic.
+	if got := findHwmonPWMDevices(filepath.Join(dir, "does-not-exist")); len(got) != 0 {
+		t.Errorf("findHwmonPWMDevices on a missing tree = %+v, want empty", got)
+	}
+
+	// scanHwmonDevices (the --list-hwmon view) is broader: every directory
+	// with pwm or temp files, in directory order, nameless included.
+	all := scanHwmonDevices(dir)
+	if len(all) != 4 {
+		t.Fatalf("scanHwmonDevices = %+v, want all 4 device dirs", all)
+	}
+	if all[0].Dir != "hwmon0" || all[1].Dir != "hwmon1" || all[2].Dir != "hwmon2" || all[3].Dir != "hwmon3" {
+		t.Errorf("scanHwmonDevices dirs out of order: %+v", all)
+	}
+	if all[1].Name != "jc42-i2c-0" || len(all[1].Channels) != 0 || len(all[1].Temps) != 1 {
+		t.Errorf("temp-only device scanned wrong: %+v", all[1])
+	}
+	if all[2].Name != "" || len(all[2].Channels) != 1 {
+		t.Errorf("nameless pwm device scanned wrong: %+v", all[2])
 	}
 }
 
@@ -54,6 +155,7 @@ func TestResolveCommand(t *testing.T) {
 		{"no args runs the daemon", nil, "daemon"},
 		{"empty args runs the daemon", []string{}, "daemon"},
 		{"--list-gpus", []string{"--list-gpus"}, "list-gpus"},
+		{"--list-hwmon", []string{"--list-hwmon"}, "list-hwmon"},
 		{"-w", []string{"-w"}, "write-config"},
 		{"--write-config", []string{"--write-config"}, "write-config"},
 		{"-h", []string{"-h"}, "help"},
@@ -345,7 +447,7 @@ func TestLoadConfig_YAMLSpecifics(t *testing.T) {
 
 	t.Run("YAML 1.1 style booleans work", func(t *testing.T) {
 		for _, v := range []string{"yes", "Yes", "on", "ON", "True", "TRUE"} {
-			content := fmt.Sprintf("update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    kill-processes: %s\n    temperature-ranges:\n      - max: 100\n        fan: 50\n        hysteresis: 3", v)
+			content := fmt.Sprintf("update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    kill-processes: %s\nfans:\n  - gpu: GPU-test-0001\n    temperature-ranges:\n      - max: 100\n        fan: 50\n        hysteresis: 3", v)
 			config, err := loadConfiguration(createTempConfig(t, content))
 			if err != nil {
 				t.Fatalf("kill-processes: %s: loadConfiguration failed: %v", v, err)
@@ -366,17 +468,17 @@ default-ranges: &ranges
   - max: 100
     fan: 100
     hysteresis: 3
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges: *ranges
-  - uuid: GPU-test-0002
+  - gpu: GPU-test-0002
     temperature-ranges: *ranges
 `
 		config, err := loadConfiguration(createTempConfig(t, content))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
-		for _, g := range config.GPUs {
+		for _, g := range config.Fans {
 			if len(g.TemperatureRanges) != 2 || g.TemperatureRanges[1].MaxTemperature != 100 {
 				t.Errorf("alias did not expand into temperature-ranges: %+v", g.TemperatureRanges)
 			}
@@ -404,8 +506,8 @@ func createTempConfig(t *testing.T, content string) string {
 
 func TestLoadConfiguration_ValidConfig(t *testing.T) {
 	content := `update-ms: 10
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 100
         fan: 50
@@ -424,8 +526,8 @@ gpus:
 
 func TestLoadConfiguration_ZeroTimeToUpdate(t *testing.T) {
 	content := `update-ms: 0
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 100
         fan: 50
@@ -444,8 +546,8 @@ gpus:
 
 func TestLoadConfiguration_NegativeTimeToUpdate(t *testing.T) {
 	content := `update-ms: -10
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 100
         fan: 50
@@ -468,7 +570,7 @@ func TestLoadConfiguration_SensorSamplesDefaults(t *testing.T) {
 		"update-ms: 5",
 		"update-ms: 5\nsensor-samples: -3",
 	} {
-		content += "\ngpus:\n  - uuid: GPU-test-0001\n    temperature-ranges:\n      - max: 100\n        fan: 50"
+		content += "\nfans:\n  - gpu: GPU-test-0001\n    temperature-ranges:\n      - max: 100\n        fan: 50"
 		config, err := loadConfiguration(createTempConfig(t, content))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
@@ -513,8 +615,8 @@ func TestLoadConfiguration_MinFanSpeedClamped(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			content := fmt.Sprintf(`update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     min-fan-speed: %d
     temperature-ranges:
       - max: 100
@@ -524,8 +626,8 @@ gpus:
 			if err != nil {
 				t.Fatalf("loadConfiguration failed: %v", err)
 			}
-			if config.GPUs[0].MinFanSpeed != tt.want {
-				t.Errorf("MinFanSpeed = %d, want %d", config.GPUs[0].MinFanSpeed, tt.want)
+			if config.Fans[0].MinFanSpeed != tt.want {
+				t.Errorf("MinFanSpeed = %d, want %d", config.Fans[0].MinFanSpeed, tt.want)
 			}
 		})
 	}
@@ -555,7 +657,7 @@ func TestLoadConfiguration_CriticalTemp(t *testing.T) {
 			if tt.field != "" {
 				fieldLine = tt.field + "\n"
 			}
-			content := fmt.Sprintf("update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n%s    temperature-ranges:\n      - max: 100\n        fan: 50\n        hysteresis: 3", fieldLine)
+			content := fmt.Sprintf("update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n%s", fieldLine)
 			config, err := loadConfiguration(createTempConfig(t, content))
 			if err != nil {
 				t.Fatalf("loadConfiguration failed: %v", err)
@@ -596,8 +698,8 @@ func TestClampCriticalTempToHardware(t *testing.T) {
 
 func TestLoadConfiguration_EmptyRanges(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001`
+fans:
+  - gpu: GPU-test-0001`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -610,8 +712,8 @@ func TestLoadConfiguration_DecreasingMaxTemperature(t *testing.T) {
 	// Range bounds are derived from max alone, so a decreasing
 	// max is the only "inverted range" left to reject.
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 40
         fan: 50
@@ -629,8 +731,8 @@ gpus:
 
 func TestLoadConfiguration_FanSpeedAbove100(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 100
         fan: 150
@@ -645,8 +747,8 @@ gpus:
 
 func TestLoadConfiguration_NegativeFanSpeed(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 100
         fan: -10
@@ -661,8 +763,8 @@ gpus:
 
 func TestLoadConfiguration_NegativeHysteresis(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 100
         fan: 50
@@ -680,16 +782,8 @@ func TestLoadConfiguration_ValidPowerLimits(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     limit-power: 250
-    temperature-ranges:
-      - max: 100
-        fan: 50
-        hysteresis: 3
   - uuid: GPU-test-0002
-    limit-power: 300
-    temperature-ranges:
-      - max: 100
-        fan: 50
-        hysteresis: 3`
+    limit-power: 300`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -714,11 +808,7 @@ func TestLoadConfiguration_PowerLimitZeroW(t *testing.T) {
 	content := `update-ms: 5
 gpus:
   - uuid: GPU-test-0001
-    limit-power: 0
-    temperature-ranges:
-      - max: 100
-        fan: 50
-        hysteresis: 3`
+    limit-power: 0`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -734,11 +824,7 @@ func TestLoadConfiguration_PowerLimitNegativeW(t *testing.T) {
 	content := `update-ms: 5
 gpus:
   - uuid: GPU-test-0001
-    limit-power: -100
-    temperature-ranges:
-      - max: 100
-        fan: 50
-        hysteresis: 3`
+    limit-power: -100`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -747,15 +833,15 @@ gpus:
 	}
 }
 
-func TestLoadConfiguration_EmptyGPUs(t *testing.T) {
-	// Only explicitly configured GPUs are ever managed, so a config with no
-	// gpus entries is a misconfiguration, not a no-op.
+func TestLoadConfiguration_EmptyConfig(t *testing.T) {
+	// Only explicitly configured fans/card actions are ever managed, so a
+	// config with no fans: and no gpus: entries is a misconfiguration.
 	content := `update-ms: 5`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
 	if err == nil {
-		t.Error("Expected error for empty gpus list, got nil")
+		t.Error("Expected error for empty config, got nil")
 	}
 }
 
@@ -763,13 +849,9 @@ func TestLoadConfiguration_DuplicateUUID(t *testing.T) {
 	content := `update-ms: 5
 gpus:
   - uuid: GPU-test-0001
-    temperature-ranges:
-      - max: 100
-        fan: 50
+    critical-temp: 90
   - uuid: GPU-test-0001
-    temperature-ranges:
-      - max: 100
-        fan: 50`
+    critical-temp: 85`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -781,9 +863,7 @@ gpus:
 func TestLoadConfiguration_EmptyUUID(t *testing.T) {
 	content := `update-ms: 5
 gpus:
-  - temperature-ranges:
-      - max: 100
-        fan: 50`
+  - critical-temp: 90`
 	configPath := createTempConfig(t, content)
 
 	_, err := loadConfiguration(configPath)
@@ -857,8 +937,8 @@ func TestGetFanSpeedForTemperature_ExplicitZeroOverridesFallback(t *testing.T) {
 
 func TestLoadConfiguration_AsymmetricHysteresisFields(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 40
         fan: 30
@@ -874,7 +954,7 @@ gpus:
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
 
-	r0 := config.GPUs[0].TemperatureRanges[0]
+	r0 := config.Fans[0].TemperatureRanges[0]
 	if r0.HysteresisUp == nil || *r0.HysteresisUp != 2 {
 		t.Errorf("HysteresisUp = %v, want pointer to 2", r0.HysteresisUp)
 	}
@@ -890,7 +970,7 @@ gpus:
 
 	// Range 1 sets only the symmetric field; both accessors must fall
 	// back to it (Hysteresis=4).
-	r1 := config.GPUs[0].TemperatureRanges[1]
+	r1 := config.Fans[0].TemperatureRanges[1]
 	if r1.HysteresisUp != nil || r1.HysteresisDown != nil {
 		t.Errorf("range 1 directional fields should be nil, got (%v, %v)", r1.HysteresisUp, r1.HysteresisDown)
 	}
@@ -901,8 +981,8 @@ gpus:
 
 func TestLoadConfiguration_NegativeHysteresisUp(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 40
         fan: 30
@@ -919,8 +999,8 @@ gpus:
 
 func TestLoadConfiguration_NegativeHysteresisDown(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 40
         fan: 30
@@ -1149,8 +1229,8 @@ func TestApplyFanOffset(t *testing.T) {
 
 func TestLoadConfiguration_FanOffset(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     fan-offset: [0, 10]
     temperature-ranges:
       - max: 100
@@ -1162,7 +1242,7 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if got := config.GPUs[0].FanOffset; len(got) != 2 || got[0] != 0 || got[1] != 10 {
+	if got := config.Fans[0].FanOffset; len(got) != 2 || got[0] != 0 || got[1] != 10 {
 		t.Errorf("FanOffset = %v, want [0 10]", got)
 	}
 }
@@ -1200,10 +1280,10 @@ func TestHysteresisHoldInteraction(t *testing.T) {
 	}
 }
 
-func TestLoadConfiguration_MinHoldTimeDefault(t *testing.T) {
+func TestLoadConfiguration_MinHoldSDefault(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 100
         fan: 50
@@ -1214,15 +1294,15 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].MinHoldTime != 0 {
-		t.Errorf("MinHoldTime = %d, want 0 (disabled by default)", config.GPUs[0].MinHoldTime)
+	if config.Fans[0].MinHoldS != 0 {
+		t.Errorf("MinHoldS = %d, want 0 (disabled by default)", config.Fans[0].MinHoldS)
 	}
 }
 
 func TestLoadConfiguration_MinHoldWSet(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     min-hold-w: 20
     temperature-ranges:
       - max: 100
@@ -1234,15 +1314,15 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].MinHoldW != 20 {
-		t.Errorf("MinHoldW = %d, want 20", config.GPUs[0].MinHoldW)
+	if config.Fans[0].MinHoldW != 20 {
+		t.Errorf("MinHoldW = %d, want 20", config.Fans[0].MinHoldW)
 	}
 }
 
 func TestLoadConfiguration_MinHoldWDefault(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 100
         fan: 50
@@ -1253,8 +1333,8 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].MinHoldW != 0 {
-		t.Errorf("MinHoldW = %d, want 0 (disabled by default)", config.GPUs[0].MinHoldW)
+	if config.Fans[0].MinHoldW != 0 {
+		t.Errorf("MinHoldW = %d, want 0 (disabled by default)", config.Fans[0].MinHoldW)
 	}
 }
 
@@ -1262,8 +1342,8 @@ func TestLoadConfiguration_MinHoldWNegative(t *testing.T) {
 	// A negative value is the user thinking of the power *drop*; the gate
 	// only cares about magnitude, so the sign is ignored, not the value zeroed.
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     min-hold-w: -10
     temperature-ranges:
       - max: 100
@@ -1275,15 +1355,15 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].MinHoldW != 10 {
-		t.Errorf("MinHoldW = %d, want 10 (sign ignored, magnitude used)", config.GPUs[0].MinHoldW)
+	if config.Fans[0].MinHoldW != 10 {
+		t.Errorf("MinHoldW = %d, want 10 (sign ignored, magnitude used)", config.Fans[0].MinHoldW)
 	}
 }
 
-func TestLoadConfiguration_MinHoldTimeSet(t *testing.T) {
+func TestLoadConfiguration_MinHoldSSet(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     min-hold-s: 120
     temperature-ranges:
       - max: 100
@@ -1295,8 +1375,8 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].MinHoldTime != 120 {
-		t.Errorf("MinHoldTime = %d, want 120", config.GPUs[0].MinHoldTime)
+	if config.Fans[0].MinHoldS != 120 {
+		t.Errorf("MinHoldS = %d, want 120", config.Fans[0].MinHoldS)
 	}
 }
 
@@ -1351,10 +1431,7 @@ func TestLoadConfiguration_KillProcessesDefault(t *testing.T) {
 	content := `update-ms: 5
 gpus:
   - uuid: GPU-test-0001
-    temperature-ranges:
-      - max: 100
-        fan: 50
-        hysteresis: 3`
+    critical-temp: 90`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -1371,10 +1448,7 @@ func TestLoadConfiguration_KillProcessesOptIn(t *testing.T) {
 gpus:
   - uuid: GPU-test-0001
     kill-processes: true
-    temperature-ranges:
-      - max: 100
-        fan: 50
-        hysteresis: 3`
+    critical-temp: 90`
 	configPath := createTempConfig(t, content)
 
 	config, err := loadConfiguration(configPath)
@@ -1439,10 +1513,10 @@ func TestLogDeduper_CapClearsTable(t *testing.T) {
 	}
 }
 
-func TestLoadConfiguration_MinHoldTimeNegative(t *testing.T) {
+func TestLoadConfiguration_MinHoldSNegative(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     min-hold-s: -10
     temperature-ranges:
       - max: 100
@@ -1454,8 +1528,8 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].MinHoldTime != 0 {
-		t.Errorf("MinHoldTime = %d, want 0 (clamped from negative)", config.GPUs[0].MinHoldTime)
+	if config.Fans[0].MinHoldS != 0 {
+		t.Errorf("MinHoldS = %d, want 0 (clamped from negative)", config.Fans[0].MinHoldS)
 	}
 }
 
@@ -1587,8 +1661,8 @@ func TestCurveSpeedForTemperature_EmptyRanges(t *testing.T) {
 
 func TestPreviewSpeed_StepBands(t *testing.T) {
 	configPath := createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     curve: step
     temperature-ranges:
       - max: 40
@@ -1601,13 +1675,13 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	g := config.GPUs[0]
+	f := config.Fans[0]
 	// Step shows the plain configured bands: each row lands on its range's
 	// speed, whatever the hysteresis would do at runtime.
 	for _, tt := range []struct{ temp, want int }{
 		{0, 30}, {35, 30}, {40, 50}, {55, 50}, {60, 100}, {95, 100},
 	} {
-		if got := previewSpeed(g, tt.temp); got != tt.want {
+		if got := previewSpeed(f.TemperatureRanges, f.Curve, f.Gamma, tt.temp); got != tt.want {
 			t.Errorf("previewSpeed(step, %d) = %d, want %d", tt.temp, got, tt.want)
 		}
 	}
@@ -1615,8 +1689,8 @@ gpus:
 
 func TestPreviewSpeed_StepBelowFloorIsUncontrolled(t *testing.T) {
 	configPath := createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     floor-temperature: 30
     temperature-ranges:
       - max: 40
@@ -1625,20 +1699,20 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	g := config.GPUs[0]
+	f := config.Fans[0]
 	// Below floor-temperature the firmware owns the fans: no band to draw.
-	if got := previewSpeed(g, 25); got != 0 {
+	if got := previewSpeed(f.TemperatureRanges, f.Curve, f.Gamma, 25); got != 0 {
 		t.Errorf("previewSpeed below floor = %d, want 0", got)
 	}
-	if got := previewSpeed(g, 30); got != 30 {
+	if got := previewSpeed(f.TemperatureRanges, f.Curve, f.Gamma, 30); got != 30 {
 		t.Errorf("previewSpeed at floor = %d, want 30", got)
 	}
 }
 
 func TestRenderCurvePreview(t *testing.T) {
 	configPath := createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     curve: gcurve
     gamma: 2
     min-fan-speed: 20
@@ -1653,7 +1727,7 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	out := renderCurvePreview(config, nil)
+	out := renderCurvePreview(config, nil, nil)
 
 	lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
 	// Header + 25 grid rows (0..96 °C in 4 °C steps); nothing at 100+ is drawn.
@@ -1679,12 +1753,12 @@ gpus:
 
 func TestRenderCurvePreview_UUIDMarks(t *testing.T) {
 	configPath := createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-here
+fans:
+  - gpu: GPU-here
     temperature-ranges:
       - max: 100
         fan: 50
-  - uuid: GPU-not-here
+  - gpu: GPU-not-here
     temperature-ranges:
       - max: 100
         fan: 50`)
@@ -1694,23 +1768,23 @@ gpus:
 	}
 
 	// No hardware UUIDs: no marks at all.
-	if out := renderCurvePreview(config, nil); strings.Contains(out, "✓") || strings.Contains(out, "✗") {
+	if out := renderCurvePreview(config, nil, nil); strings.Contains(out, "✓") || strings.Contains(out, "✗") {
 		t.Errorf("preview without hardware UUIDs should carry no marks:\n%s", out)
 	}
 
-	// With hardware UUIDs: "✓ UUID valid" next to the match, "✗ UUID not
+	// With hardware UUIDs: "✓ uuid present" next to the match, "✗ UUID not
 	// found" next to the miss. Tests run with stdout redirected, so marks are
 	// uncolored.
-	out := renderCurvePreview(config, []string{"GPU-here", "GPU-other"})
-	if !strings.Contains(out, "GPU-here ✓ UUID valid") {
-		t.Errorf("missing UUID-valid mark next to matched UUID:\n%s", out)
+	out := renderCurvePreview(config, []string{"GPU-here", "GPU-other"}, nil)
+	if !strings.Contains(out, "GPU-here ✓ uuid present") {
+		t.Errorf("missing UUID-present mark next to matched UUID:\n%s", out)
 	}
-	if !strings.Contains(out, "GPU-not-here ✗ UUID not found") {
+	if !strings.Contains(out, "GPU-not-here ✗ uuid not found") {
 		t.Errorf("missing UUID-not-found mark next to unmatched UUID:\n%s", out)
 	}
 }
 
-func TestCheckUUIDs_RealHardware(t *testing.T) {
+func TestPreviewCurve_UUIDs_RealHardware(t *testing.T) {
 	count := requireNVML(t)
 
 	uuids := make([]string, 0, count)
@@ -1729,14 +1803,12 @@ func TestCheckUUIDs_RealHardware(t *testing.T) {
 	// A config whose UUIDs are all real must render every header marked ✓;
 	// one bogus UUID gets exactly one ✗. Tests run with stdout redirected,
 	// so marks are uncolored.
-	config := Config{}
-	for _, uuid := range uuids {
-		config.GPUs = append(config.GPUs, GPUConfig{
-			UUID:              uuid,
-			TemperatureRanges: []TemperatureRange{{MaxTemperature: 100, FanSpeed: 50}},
-		})
+	configPath := createTempConfig(t, "update-ms: 5\nfans:\n"+uuidYAML(uuids))
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	out := renderCurvePreview(config, uuids)
+	out := renderCurvePreview(config, uuids, nil)
 	if n := strings.Count(out, "✓"); n != len(uuids) {
 		t.Errorf("preview has %d ✓ marks, want %d (one per real GPU)", n, len(uuids))
 	}
@@ -1744,15 +1816,24 @@ func TestCheckUUIDs_RealHardware(t *testing.T) {
 		t.Errorf("preview has %d ✗ marks, want 0 for all-real UUIDs", n)
 	}
 
-	bogus := Config{}
-	bogus.GPUs = append(config.GPUs, GPUConfig{
-		UUID:              "GPU-does-not-exist",
-		TemperatureRanges: []TemperatureRange{{MaxTemperature: 100, FanSpeed: 50}},
-	})
-	out = renderCurvePreview(bogus, uuids)
+	bogusPath := createTempConfig(t, "update-ms: 5\nfans:\n"+uuidYAML(append(uuids, "GPU-does-not-exist")))
+	bogus, err := loadConfiguration(bogusPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	out = renderCurvePreview(bogus, uuids, nil)
 	if n := strings.Count(out, "✗"); n != 1 {
 		t.Errorf("preview has %d ✗ marks, want 1 for the bogus UUID", n)
 	}
+}
+
+// uuidYAML renders a fans: body with one flat fan item per UUID.
+func uuidYAML(uuids []string) string {
+	var b strings.Builder
+	for _, uuid := range uuids {
+		fmt.Fprintf(&b, "  - gpu: %s\n    temperature-ranges:\n      - max: 100\n        fan: 50\n", uuid)
+	}
+	return b.String()
 }
 
 func TestGcurveSpeedForTemperature(t *testing.T) {
@@ -1818,41 +1899,41 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
         hysteresis: 3`
 
 	t.Run("defaults to 0", func(t *testing.T) {
-		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n"+rangesYAML))
+		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\nfans:\n  - gpu: GPU-test-0001\n"+rangesYAML))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
-		if config.GPUs[0].FloorTemperature != 0 {
-			t.Errorf("FloorTemperature = %d, want 0", config.GPUs[0].FloorTemperature)
+		if config.Fans[0].FloorTemperature != 0 {
+			t.Errorf("FloorTemperature = %d, want 0", config.Fans[0].FloorTemperature)
 		}
-		if config.GPUs[0].TemperatureRanges[0].MinTemperature != 0 {
-			t.Errorf("range 0 MinTemperature = %d, want 0", config.GPUs[0].TemperatureRanges[0].MinTemperature)
+		if config.Fans[0].TemperatureRanges[0].MinTemperature != 0 {
+			t.Errorf("range 0 MinTemperature = %d, want 0", config.Fans[0].TemperatureRanges[0].MinTemperature)
 		}
 	})
 
 	t.Run("valid floor becomes the first range's lower bound", func(t *testing.T) {
-		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: 30\n"+rangesYAML))
+		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\nfans:\n  - gpu: GPU-test-0001\n    floor-temperature: 30\n"+rangesYAML))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
-		if config.GPUs[0].FloorTemperature != 30 {
-			t.Errorf("FloorTemperature = %d, want 30", config.GPUs[0].FloorTemperature)
+		if config.Fans[0].FloorTemperature != 30 {
+			t.Errorf("FloorTemperature = %d, want 30", config.Fans[0].FloorTemperature)
 		}
-		if config.GPUs[0].TemperatureRanges[0].MinTemperature != 30 {
-			t.Errorf("range 0 MinTemperature = %d, want 30", config.GPUs[0].TemperatureRanges[0].MinTemperature)
+		if config.Fans[0].TemperatureRanges[0].MinTemperature != 30 {
+			t.Errorf("range 0 MinTemperature = %d, want 30", config.Fans[0].TemperatureRanges[0].MinTemperature)
 		}
-		if config.GPUs[0].TemperatureRanges[1].MinTemperature != 40 {
-			t.Errorf("range 1 MinTemperature = %d, want 40", config.GPUs[0].TemperatureRanges[1].MinTemperature)
+		if config.Fans[0].TemperatureRanges[1].MinTemperature != 40 {
+			t.Errorf("range 1 MinTemperature = %d, want 40", config.Fans[0].TemperatureRanges[1].MinTemperature)
 		}
 	})
 
 	t.Run("negative floor clamps to 0", func(t *testing.T) {
-		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: -10\n"+rangesYAML))
+		config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\nfans:\n  - gpu: GPU-test-0001\n    floor-temperature: -10\n"+rangesYAML))
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
-		if config.GPUs[0].FloorTemperature != 0 {
-			t.Errorf("FloorTemperature = %d, want 0 (clamped from negative)", config.GPUs[0].FloorTemperature)
+		if config.Fans[0].FloorTemperature != 0 {
+			t.Errorf("FloorTemperature = %d, want 0 (clamped from negative)", config.Fans[0].FloorTemperature)
 		}
 	})
 
@@ -1860,7 +1941,7 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 		// The floor is a gate, not a range filter: a range whose max the
 		// floor meets or exceeds could never be consulted (temps below the
 		// floor get AUTO), so this is a config mistake, rejected not trimmed.
-		if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: 200\n"+rangesYAML)); err == nil {
+		if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\nfans:\n  - gpu: GPU-test-0001\n    floor-temperature: 200\n"+rangesYAML)); err == nil {
 			t.Error("expected error for floor above every range's max, got nil")
 		}
 	})
@@ -1876,7 +1957,7 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 		// Floor 50 meets or exceeds the first range's max (40); floor 65
 		// likewise. Both are rejected rather than silently trimmed.
 		for _, floor := range []int{50, 65} {
-			if _, err := loadConfiguration(createTempConfig(t, fmt.Sprintf("update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    floor-temperature: %d\n", floor)+threeRanges)); err == nil {
+			if _, err := loadConfiguration(createTempConfig(t, fmt.Sprintf("update-ms: 5\nfans:\n  - gpu: GPU-test-0001\n    floor-temperature: %d\n", floor)+threeRanges)); err == nil {
 				t.Errorf("floor %d: expected error for floor at/above the first range's max, got nil", floor)
 			}
 		}
@@ -1894,7 +1975,7 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 
 	t.Run("healthy config logs no warnings", func(t *testing.T) {
 		out := captureLogOutput(t, func() {
-			if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 88\n"+rangesYAML)); err != nil {
+			if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 88\nfans:\n  - gpu: GPU-test-0001\n"+rangesYAML)); err != nil {
 				t.Fatalf("loadConfiguration failed: %v", err)
 			}
 		})
@@ -1905,7 +1986,7 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 
 	t.Run("critical at or below the first range's max warns that later ranges are unreachable (step only)", func(t *testing.T) {
 		out := captureLogOutput(t, func() {
-			if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\n"+rangesYAML)); err != nil {
+			if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\nfans:\n  - gpu: GPU-test-0001\n"+rangesYAML)); err != nil {
 				t.Fatalf("loadConfiguration failed: %v", err)
 			}
 		})
@@ -1917,7 +1998,7 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 	t.Run("the same config in an eased mode does not warn: every range stays reachable", func(t *testing.T) {
 		for _, curve := range []string{"ramp", "scurve", "gcurve"} {
 			out := captureLogOutput(t, func() {
-				if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    curve: "+curve+"\n    critical-temp: 30\n"+rangesYAML)); err != nil {
+				if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\nfans:\n  - gpu: GPU-test-0001\n    curve: "+curve+"\n"+rangesYAML)); err != nil {
 					t.Fatalf("loadConfiguration failed: %v", err)
 				}
 			})
@@ -1931,10 +2012,10 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 		// floor >= critical makes every range-managed temperature already
 		// critical (emergency 100%): the ranges are unreachable, so reject
 		// instead of warning.
-		if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\n    floor-temperature: 30\n"+rangesYAML)); err == nil {
+		if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\nfans:\n  - gpu: GPU-test-0001\n    floor-temperature: 30\n"+rangesYAML)); err == nil {
 			t.Error("expected error for floor at or above critical, got nil")
 		}
-		if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\n    floor-temperature: 20\n"+rangesYAML)); err != nil {
+		if _, err := loadConfiguration(createTempConfig(t, "update-ms: 5\ngpus:\n  - uuid: GPU-test-0001\n    critical-temp: 30\nfans:\n  - gpu: GPU-test-0001\n    floor-temperature: 20\n"+rangesYAML)); err != nil {
 			t.Fatalf("floor below critical must stay valid: %v", err)
 		}
 	})
@@ -1942,8 +2023,8 @@ func TestLoadConfiguration_WarnsDegenerateConfigs(t *testing.T) {
 
 func TestLoadConfiguration_CurveField(t *testing.T) {
 	content := `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     curve: scurve
     temperature-ranges:
       - max: 100
@@ -1955,14 +2036,14 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].Curve != "scurve" {
-		t.Errorf("Curve = %q, want scurve", config.GPUs[0].Curve)
+	if config.Fans[0].Curve != "scurve" {
+		t.Errorf("Curve = %q, want scurve", config.Fans[0].Curve)
 	}
 
 	// Omitted means step mode (the default).
 	configPath = createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     temperature-ranges:
       - max: 100
         fan: 50
@@ -1971,15 +2052,15 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].Curve != "step" {
-		t.Errorf("Curve = %q, want step when omitted", config.GPUs[0].Curve)
+	if config.Fans[0].Curve != "step" {
+		t.Errorf("Curve = %q, want step when omitted", config.Fans[0].Curve)
 	}
 }
 
 func TestLoadConfiguration_CurveRampField(t *testing.T) {
 	configPath := createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     curve: ramp
     temperature-ranges:
       - max: 100
@@ -1989,15 +2070,15 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].Curve != "ramp" {
-		t.Errorf("Curve = %q, want ramp", config.GPUs[0].Curve)
+	if config.Fans[0].Curve != "ramp" {
+		t.Errorf("Curve = %q, want ramp", config.Fans[0].Curve)
 	}
 }
 
 func TestLoadConfiguration_InvalidCurveRejected(t *testing.T) {
 	configPath := createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     curve: squiggle
     temperature-ranges:
       - max: 100
@@ -2011,8 +2092,8 @@ gpus:
 func TestLoadConfiguration_GammaDefaults(t *testing.T) {
 	// Unset gamma on gcurve means the default of 2.
 	configPath := createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     curve: gcurve
     temperature-ranges:
       - max: 100
@@ -2022,14 +2103,14 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].Gamma != 2 {
-		t.Errorf("Gamma = %v, want 2 by default", config.GPUs[0].Gamma)
+	if config.Fans[0].Gamma != 2 {
+		t.Errorf("Gamma = %v, want 2 by default", config.Fans[0].Gamma)
 	}
 
 	// An explicit gamma is kept.
 	configPath = createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     curve: gcurve
     gamma: 0.5
     temperature-ranges:
@@ -2040,14 +2121,14 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].Gamma != 0.5 {
-		t.Errorf("Gamma = %v, want 0.5", config.GPUs[0].Gamma)
+	if config.Fans[0].Gamma != 0.5 {
+		t.Errorf("Gamma = %v, want 0.5", config.Fans[0].Gamma)
 	}
 
 	// NaN gamma is not a usable exponent; it gets the default of 2.
 	configPath = createTempConfig(t, `update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
+fans:
+  - gpu: GPU-test-0001
     curve: gcurve
     gamma: .nan
     temperature-ranges:
@@ -2058,13 +2139,13 @@ gpus:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.GPUs[0].Gamma != 2 {
-		t.Errorf("Gamma = %v, want 2 for NaN gamma", config.GPUs[0].Gamma)
+	if config.Fans[0].Gamma != 2 {
+		t.Errorf("Gamma = %v, want 2 for NaN gamma", config.Fans[0].Gamma)
 	}
 }
 
 func TestManagedByUUID(t *testing.T) {
-	configGPUs := []GPUConfig{
+	configGPUs := []CardAction{
 		{UUID: "GPU-b"},
 		{UUID: "GPU-a"},
 		{UUID: "GPU-c"},
@@ -2089,7 +2170,7 @@ func TestManagedByUUID(t *testing.T) {
 
 	// An unreadable hardware UUID (empty string) never matches anything,
 	// not even an empty-UUID config entry: unmanaged means unmanaged.
-	configGPUs = []GPUConfig{{UUID: ""}, {UUID: "GPU-real"}}
+	configGPUs = []CardAction{{UUID: ""}, {UUID: "GPU-real"}}
 	hardware = []string{"", "GPU-real"}
 	got = managedByUUID(configGPUs, hardware)
 	want = []int{-1, 1}
@@ -2167,9 +2248,9 @@ func TestHardware_UUIDsAreUniqueAndMapToConfig(t *testing.T) {
 	// A config listing exactly these UUIDs in reverse order must map each
 	// hardware index back to its own entry, this is the same matching the
 	// daemon performs at startup against the real config.
-	configGPUs := make([]GPUConfig, count)
+	configGPUs := make([]CardAction, count)
 	for i, uuid := range hardwareUUIDs {
-		configGPUs[count-1-i] = GPUConfig{UUID: uuid}
+		configGPUs[count-1-i] = CardAction{UUID: uuid}
 	}
 	got := managedByUUID(configGPUs, hardwareUUIDs)
 	for i := range got {
@@ -2184,7 +2265,7 @@ func TestReconcileCriticalTemp_RealHardware(t *testing.T) {
 
 	config := Config{}
 	for i := 0; i < count; i++ {
-		config.GPUs = append(config.GPUs, GPUConfig{
+		config.GPUs = append(config.GPUs, CardAction{
 			UUID:         fmt.Sprintf("test-%d", i),
 			CriticalTemp: 200, // deliberately above any hardware shutdown threshold
 		})
@@ -2286,7 +2367,7 @@ func TestApplyPowerLimit_RealHardware(t *testing.T) {
 	// A limit far above the hardware maximum must be clamped to it, and a
 	// limit far below the minimum clamped up: the same clamping applyPowerLimit
 	// performs for user configs.
-	applyPowerLimit(Config{GPUs: []GPUConfig{{UUID: "test", PowerLimitW: int((maxMW + 50000) / 1000)}}}, &daemonState{managedByIndex: []int{0}})
+	applyPowerLimit(Config{GPUs: []CardAction{{UUID: "test", PowerLimitW: int((maxMW + 50000) / 1000)}}}, &daemonState{managedByIndex: []int{0}})
 	if got, ret := nvml.DeviceGetPowerManagementLimit(device); ret != nvml.SUCCESS {
 		t.Fatalf("reading back power limit: %s", nvml.ErrorString(ret))
 	} else if got != uint32(maxMW) {
@@ -2294,7 +2375,7 @@ func TestApplyPowerLimit_RealHardware(t *testing.T) {
 	}
 
 	if minMW > 1000 {
-		applyPowerLimit(Config{GPUs: []GPUConfig{{UUID: "test", PowerLimitW: 1}}}, &daemonState{managedByIndex: []int{0}})
+		applyPowerLimit(Config{GPUs: []CardAction{{UUID: "test", PowerLimitW: 1}}}, &daemonState{managedByIndex: []int{0}})
 		if got, ret := nvml.DeviceGetPowerManagementLimit(device); ret != nvml.SUCCESS {
 			t.Fatalf("reading back power limit: %s", nvml.ErrorString(ret))
 		} else if got != uint32(minMW) {
@@ -2355,5 +2436,593 @@ func TestFanControlPolicy_RoundTrip(t *testing.T) {
 			break
 		}
 		time.Sleep(250 * time.Millisecond)
+	}
+}
+
+// ---- unified sources/fans shape -------------------
+
+func TestParseSourceAddress(t *testing.T) {
+	tests := []struct {
+		ref    string
+		kind   sourceKind
+		uuid   string
+		hwmon  string
+		file   string
+		path   string
+		wantOK bool
+	}{
+		{ref: "gpu:GPU-abc", kind: sourceGPU, uuid: "GPU-abc", wantOK: true},
+		{ref: "k10temp:temp1_input", kind: sourceHwmon, hwmon: "k10temp", file: "temp1_input", wantOK: true},
+		{ref: "/sys/class/hwmon/hwmon0/temp1_input", kind: sourcePath, path: "/sys/class/hwmon/hwmon0/temp1_input", wantOK: true},
+		{ref: " gpu:GPU-abc ", kind: sourceGPU, uuid: "GPU-abc", wantOK: true}, // trimmed
+		{ref: "", wantOK: false},
+		{ref: "gpu:", wantOK: false},          // empty UUID
+		{ref: "gpu:  ", wantOK: false},        // empty UUID after trim
+		{ref: "bare-filename", wantOK: false}, // no context to resolve
+		{ref: "a:b:c", wantOK: false},         // filename may not contain ":"
+		{ref: ":temp1_input", wantOK: false},  // empty hwmon name
+		{ref: "hwmon:", wantOK: false},        // empty filename
+	}
+	for _, tt := range tests {
+		spec, err := parseSourceAddress(tt.ref)
+		if tt.wantOK {
+			if err != nil {
+				t.Errorf("parseSourceAddress(%q) error: %v", tt.ref, err)
+				continue
+			}
+			if spec.Kind != tt.kind || spec.GPUUUID != tt.uuid || spec.Hwmon != tt.hwmon || spec.File != tt.file || spec.Path != tt.path {
+				t.Errorf("parseSourceAddress(%q) = %+v, want kind=%v uuid=%q hwmon=%q file=%q path=%q", tt.ref, spec, tt.kind, tt.uuid, tt.hwmon, tt.file, tt.path)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("parseSourceAddress(%q) = %+v, want error", tt.ref, spec)
+		}
+	}
+}
+
+func TestLoadConfiguration_SourceSpecForms(t *testing.T) {
+	// Scalar shorthand: parsing yields the source, and validation defaults
+	// its smoothing to median.
+	configPath := createTempConfig(t, `update-ms: 5
+fans:
+  - hwmon: it8686
+    channels: [1]
+    source: k10temp:temp1_input
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if len(config.sourceList) != 2 {
+		t.Fatalf("sourceList has %d rows, want 2 (dummy + 1)", len(config.sourceList))
+	}
+	spec := config.sourceList[1]
+	if spec.Kind != sourceHwmon || spec.Hwmon != "k10temp" || spec.File != "temp1_input" {
+		t.Errorf("source row = %+v, want hwmon k10temp/temp1_input", spec)
+	}
+	if spec.Smoothing != smoothingMedian {
+		t.Errorf("smoothing = %q, want median default", spec.Smoothing)
+	}
+
+	// Map form: explicit smoothing is kept, power rides along.
+	configPath = createTempConfig(t, `update-ms: 5
+sources:
+  cputemp:
+    hwmon: k10temp
+    file: temp1_input
+    smoothing: mean
+    power: /sys/class/hwmon/hwmon1/power1_energy
+fans:
+  - hwmon: it8686
+    channels: [1]
+    source: cputemp
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	config, err = loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if len(config.sourceList) != 2 {
+		t.Fatalf("sourceList has %d rows, want 2 (dummy + 1)", len(config.sourceList))
+	}
+	spec = config.sourceList[1]
+	if spec.Kind != sourceHwmon || spec.Hwmon != "k10temp" || spec.File != "temp1_input" {
+		t.Errorf("source row = %+v, want hwmon k10temp/temp1_input", spec)
+	}
+	if spec.Smoothing != smoothingMean {
+		t.Errorf("smoothing = %q, want mean", spec.Smoothing)
+	}
+	if spec.Power == "" {
+		t.Errorf("power = %q, want the counter address", spec.Power)
+	}
+	if !spec.suppliesPower() {
+		t.Errorf("source with a power: address must supply power")
+	}
+
+	// Map form missing hwmon: or file: is rejected.
+	configPath = createTempConfig(t, `update-ms: 5
+sources:
+  broken:
+    hwmon: k10temp
+fans:
+  - hwmon: it8686
+    channels: [1]
+    source: broken
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	if _, err := loadConfiguration(configPath); err == nil {
+		t.Errorf("map source form missing file: should fail")
+	}
+}
+
+func TestLoadConfiguration_SourceDedupe(t *testing.T) {
+	// Two fan items sharing one source: the source resolves to a single row
+	// and both rows reference the same SourceSpec.
+	configPath := createTempConfig(t, `update-ms: 5
+fans:
+  - hwmon: it8686
+    channels: [1]
+    source: /sys/class/hwmon/hwmon1/temp1_input
+    temperature-ranges:
+      - max: 100
+        fan: 50
+  - hwmon: it8686
+    channels: [2]
+    source: /sys/class/hwmon/hwmon1/temp1_input
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if len(config.sourceList) != 2 {
+		t.Fatalf("sourceList has %d rows, want 2 (dummy + 1 deduped)", len(config.sourceList))
+	}
+	if config.Fans[0].sourceIdx != config.Fans[1].sourceIdx || config.Fans[0].sourceIdx != 1 {
+		t.Errorf("fan rows index sources %d and %d, want both 1", config.Fans[0].sourceIdx, config.Fans[1].sourceIdx)
+	}
+
+	// Two distinct sources get distinct rows.
+	configPath = createTempConfig(t, `update-ms: 5
+fans:
+  - hwmon: it8686
+    channels: [1]
+    source: /sys/class/hwmon/hwmon1/temp1_input
+    temperature-ranges:
+      - max: 100
+        fan: 50
+  - hwmon: nct6798
+    channels: [1]
+    source: /sys/class/hwmon/hwmon2/temp1_input
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	config, err = loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if len(config.sourceList) != 3 {
+		t.Fatalf("sourceList has %d rows, want 3 (dummy + 2 distinct)", len(config.sourceList))
+	}
+	if config.Fans[0].sourceIdx == config.Fans[1].sourceIdx {
+		t.Errorf("distinct sources share row %d", config.Fans[0].sourceIdx)
+	}
+}
+
+func TestReadIntFileAndSampleReadings(t *testing.T) {
+	dir := t.TempDir()
+	tempPath := filepath.Join(dir, "temp1_input")
+	if err := os.WriteFile(tempPath, []byte("51250\n"), 0o644); err != nil {
+		t.Fatalf("writing fake sysfs file: %v", err)
+	}
+	got, err := readIntFile(tempPath)
+	if err != nil || got != 51250 {
+		t.Errorf("readIntFile = (%d, %v), want (51250, nil)", got, err)
+	}
+
+	// Non-integer content is an error, not a silent zero.
+	badPath := filepath.Join(dir, "bad")
+	if err := os.WriteFile(badPath, []byte("not-a-number\n"), 0o644); err != nil {
+		t.Fatalf("writing fake sysfs file: %v", err)
+	}
+	if _, err := readIntFile(badPath); err == nil {
+		t.Errorf("readIntFile on garbage content should fail")
+	}
+	if _, err := readIntFile(filepath.Join(dir, "missing")); err == nil {
+		t.Errorf("readIntFile on a missing file should fail")
+	}
+
+	// sampleReadings drops implausible readings before they reach the
+	// combine step; a read error fails the whole window.
+	// sampleReadings works in °C, the unit plausibleTemperature compares.
+	readings := []int{50, 200, 51} // 200 is a glitch above any ceiling
+	i := 0
+	kept, err := sampleReadings(func() (int, error) {
+		v := readings[i]
+		i++
+		return v, nil
+	}, 3, 0, 125)
+	if err != nil {
+		t.Fatalf("sampleReadings: %v", err)
+	}
+	if !reflect.DeepEqual(kept, []int{50, 51}) {
+		t.Errorf("kept = %v, want [50 51]", kept)
+	}
+	if _, err := sampleReadings(func() (int, error) {
+		return 0, errors.New("sysfs gone")
+	}, 2, 0, 125); err == nil {
+		t.Errorf("sampleReadings should propagate read errors")
+	}
+}
+
+// The number of monitored temperature sources must not multiply the cycle
+// time: sampleAllSources samples them concurrently, each paced across the
+// update-ms window, so the cycle stays ~one window long regardless of source
+// count. Sequential sampling of 8 sources × 4 samples @ 200ms window would
+// take ~1.2s; concurrent takes ~150ms.
+func TestSampleAllSourcesIsConcurrent(t *testing.T) {
+	const sources, samples, windowMs = 8, 4, 200
+	dir := t.TempDir()
+	config := Config{TimeToUpdate: windowMs, SensorSamples: samples}
+	config.sourceList = make([]SourceSpec, sources+1) // row 0 is the dummy
+	for row := 1; row <= sources; row++ {
+		path := filepath.Join(dir, fmt.Sprintf("temp%d_input", row))
+		if err := os.WriteFile(path, []byte("50000\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		config.sourceList[row] = SourceSpec{Kind: sourceHwmon}
+	}
+	s := newDaemonState(config, nil, nil)
+	for row := 1; row <= sources; row++ {
+		s.sources[row].path = filepath.Join(dir, fmt.Sprintf("temp%d_input", row))
+	}
+	start := time.Now()
+	temps, sampled := sampleAllSources(config, s)
+	elapsed := time.Since(start)
+	if elapsed >= 600*time.Millisecond {
+		t.Fatalf("sampleAllSources took %v: sampling %d sources appears serialized", elapsed, sources)
+	}
+	for row := 1; row <= sources; row++ {
+		if !sampled[row] || temps[row] != 50 {
+			t.Errorf("source row %d: sampled=%v temp=%d, want sampled and 50", row, sampled[row], temps[row])
+		}
+	}
+}
+
+func TestCombineSmoothing(t *testing.T) {
+	tests := []struct {
+		name      string
+		values    []int
+		smoothing string
+		want      int
+	}{
+		{"median odd", []int{50, 10, 30}, smoothingMedian, 30},
+		{"median even rounds half away from zero", []int{10, 21}, smoothingMedian, 16},
+		{"mean rounds", []int{10, 20, 25}, smoothingMean, 18},
+		{"unknown falls back to median", []int{50, 10, 30}, "wat", 30},
+		{"empty is zero", nil, smoothingMean, 0},
+	}
+	for _, tt := range tests {
+		if got := combineSmoothing(tt.values, tt.smoothing); got != tt.want {
+			t.Errorf("combineSmoothing(%v, %q) = %d, want %d", tt.values, tt.smoothing, got, tt.want)
+		}
+	}
+}
+
+func TestCurveRefResolution(t *testing.T) {
+	// A curve-ref fills the fan's inline curve keys from the named graph.
+	var configPath string
+	configPath = createTempConfig(t, `update-ms: 5
+curves:
+  shared:
+    curve: gcurve
+    gamma: 1.5
+    temperature-ranges:
+      - max: 100
+        fan: 50
+fans:
+  - gpu: GPU-test-0001
+    curve-ref: shared
+`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if config.Fans[0].Curve != "gcurve" || config.Fans[0].Gamma != 1.5 || len(config.Fans[0].TemperatureRanges) != 1 {
+		t.Errorf("curve-ref did not resolve into the fan: curve=%q gamma=%v ranges=%v", config.Fans[0].Curve, config.Fans[0].Gamma, config.Fans[0].TemperatureRanges)
+	}
+
+	// An unknown curve-ref names the problem in the error.
+	configPath = createTempConfig(t, `update-ms: 5
+fans:
+  - gpu: GPU-test-0001
+    curve-ref: nope
+`)
+	if _, err := loadConfiguration(configPath); err == nil || !strings.Contains(err.Error(), "curve-ref") {
+		t.Errorf("unknown curve-ref error = %v, want an error mentioning curve-ref", err)
+	}
+
+	// curve-ref plus inline curve keys is rejected.
+	configPath = createTempConfig(t, `update-ms: 5
+curves:
+  shared:
+    curve: gcurve
+    temperature-ranges:
+      - max: 100
+        fan: 50
+fans:
+  - gpu: GPU-test-0001
+    curve-ref: shared
+    curve: step
+`)
+	if _, err := loadConfiguration(configPath); err == nil || !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Errorf("curve-ref + inline curve error = %v, want a mutual-exclusion error", err)
+	}
+}
+
+func TestMinHoldWRequiresPowerfulSource(t *testing.T) {
+	// A sysfs source with no power: address supplies no power, so min-hold-w
+	// on it is a config error.
+	configPath := createTempConfig(t, `update-ms: 5
+sources:
+  cputemp:
+    hwmon: k10temp
+    file: temp1_input
+fans:
+  - hwmon: it8686
+    channels: [1]
+    source: cputemp
+    min-hold-w: 10
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	if _, err := loadConfiguration(configPath); err == nil || !strings.Contains(err.Error(), "min-hold-w") {
+		t.Errorf("min-hold-w on a powerless source: error = %v, want an error mentioning min-hold-w", err)
+	}
+
+	// With a power: address the same config loads.
+	configPath = createTempConfig(t, `update-ms: 5
+sources:
+  cputemp:
+    hwmon: k10temp
+    file: temp1_input
+    power: /sys/class/hwmon/hwmon1/power1_energy
+fans:
+  - hwmon: it8686
+    channels: [1]
+    source: cputemp
+    min-hold-w: 10
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	if _, err := loadConfiguration(configPath); err != nil {
+		t.Errorf("min-hold-w on a powering source: unexpected error: %v", err)
+	}
+}
+
+func TestCounterPowerW(t *testing.T) {
+	// First call establishes the baseline: power unknown.
+	st := &energyState{}
+	if watts, known := counterPowerW(st, 1000, 0, 1e6); known {
+		t.Errorf("first call reported %d W, want unknown", watts)
+	}
+
+	// Steady forward motion: 1 J over ~1s at 1e6 scale ≈ 1 W.
+	st = &energyState{known: true, raw: 0, at: time.Now().Add(-time.Second)}
+	watts, known := counterPowerW(st, 1_000_000, 0, 1e6)
+	if !known {
+		t.Fatalf("forward delta reported unknown")
+	}
+	if watts < 0 || watts > 5 {
+		t.Errorf("counterPowerW = %d W for 1 J over 1 s, want ~1", watts)
+	}
+
+	// A counter with a wrap modulo that went below its last reading continues
+	// past the boundary: delta = wrap - old + new.
+	st = &energyState{known: true, raw: 900, at: time.Now().Add(-time.Second)}
+	watts, known = counterPowerW(st, 400, 1000, 500)
+	if !known {
+		t.Fatalf("wrapped counter reported unknown")
+	}
+	if watts < 0 || watts > 5 {
+		t.Errorf("counterPowerW = %d W for wrapped 500 units over ~1 s, want ~1", watts)
+	}
+
+	// A backwards counter with no known wrap re-baselines and reports unknown.
+	st = &energyState{known: true, raw: 500, at: time.Now().Add(-time.Second)}
+	if watts, known := counterPowerW(st, 100, 0, 1); known {
+		t.Errorf("backwards counter reported %d W, want unknown (re-baselined)", watts)
+	}
+	if st.raw != 100 {
+		t.Errorf("backwards counter baseline = %d, want re-baselined to 100", st.raw)
+	}
+}
+
+func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
+	dir := t.TempDir()
+	f := &FanConfig{
+		sysfsDir:      dir,
+		pwmEnableMemo: []int{2}, // startup value: firmware control
+		pwmManualSet:  make([]bool, 1),
+	}
+
+	// Config-space percentages map onto the driver's 0-255 contract:
+	// 0% -> 0, 50% -> 127, 100% -> 255 (integer division).
+	for _, tt := range []struct{ pct, want int }{{0, 0}, {50, 127}, {100, 255}} {
+		if err := f.writeSysfsChannel(0, tt.pct); err != nil {
+			t.Fatalf("writeSysfsChannel(%d): %v", tt.pct, err)
+		}
+		got, err := readIntFile(filepath.Join(dir, "pwm1"))
+		if err != nil || got != tt.want {
+			t.Errorf("pwm1 after %d%% = (%d, %v), want %d", tt.pct, got, err, tt.want)
+		}
+	}
+	// The first write flipped the channel to manual, and only once.
+	if got, err := readIntFile(filepath.Join(dir, "pwm1_enable")); err != nil || got != 1 {
+		t.Errorf("pwm1_enable = (%d, %v), want 1", got, err)
+	}
+
+	// Restore puts the memoized startup value back, undoing the flip.
+	f.restoreSysfsEnable()
+	if got, err := readIntFile(filepath.Join(dir, "pwm1_enable")); err != nil || got != 2 {
+		t.Errorf("pwm1_enable after restore = (%d, %v), want 2", got, err)
+	}
+
+	// Floor-release round trip: after a restore puts the channel back in
+	// firmware mode, the next write must re-flip enable to manual, or the
+	// pwm write lands on a firmware-mode channel (-EBUSY in a real driver).
+	f3 := &FanConfig{
+		sysfsDir:      t.TempDir(),
+		pwmEnableMemo: []int{0}, // firmware control at startup
+		pwmManualSet:  make([]bool, 1),
+	}
+	if err := f3.writeSysfsChannel(0, 50); err != nil {
+		t.Fatalf("writeSysfsChannel: %v", err)
+	}
+	f3.restoreSysfsEnable()
+	if got, err := readIntFile(filepath.Join(f3.sysfsDir, "pwm1_enable")); err != nil || got != 0 {
+		t.Errorf("pwm1_enable after restore = (%d, %v), want 0", got, err)
+	}
+	if f3.pwmManualSet[0] {
+		t.Error("pwmManualSet still true after restore: resume would skip the enable flip")
+	}
+	if err := f3.writeSysfsChannel(0, 100); err != nil {
+		t.Fatalf("writeSysfsChannel after resume: %v", err)
+	}
+	if got, err := readIntFile(filepath.Join(f3.sysfsDir, "pwm1_enable")); err != nil || got != 1 {
+		t.Errorf("pwm1_enable after resume = (%d, %v), want 1", got, err)
+	}
+
+	// A memo of 1 (already manual at startup) means nothing to restore: the
+	// file must not be touched by the restore.
+	dir2 := t.TempDir()
+	f2 := &FanConfig{sysfsDir: dir2, pwmEnableMemo: []int{1}, pwmManualSet: make([]bool, 1)}
+	if err := f2.writeSysfsChannel(0, 100); err != nil {
+		t.Fatalf("writeSysfsChannel: %v", err)
+	}
+	f2.restoreSysfsEnable() // memo 1: nothing to restore, file keeps the 1
+	if got, err := readIntFile(filepath.Join(dir2, "pwm1_enable")); err != nil || got != 1 {
+		t.Errorf("pwm1_enable after restore with memo 1 = (%d, %v), want unchanged 1", got, err)
+	}
+}
+
+// The critical-temp invariant: critical only ever applies to fans whose
+// resolved temperature source is a gpu.
+func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
+	// Fake /sys/class/hwmon tree: the fan's source reads 95°C.
+	fakeClass := t.TempDir()
+	devDir := filepath.Join(fakeClass, "hwmon0")
+	if err := os.Mkdir(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"name": "it8686_80060607", "temp1_input": "95000"} {
+		if err := os.WriteFile(filepath.Join(devDir, name), []byte(content+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\nsensor-samples: 1\nfans:\n  - hwmon: it8686_80060607\n    channels: [1]\n    source: it8686_80060607:temp1_input\n    temperature-ranges:\n      - max: 40\n        fan: 10\n      - max: 70\n        fan: 70\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hwmonDirs, err := resolveHwmonDirs(fakeClass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveFanRows(&config, nil, hwmonDirs, nil)
+	if config.Fans[0].disabled {
+		t.Fatal("the hwmon fan should be enabled against the fake tree")
+	}
+	state := newDaemonState(config, nil, nil)
+	wireSourceRuntimes(config, state, nil, hwmonDirs)
+
+	captureLogOutput(t, func() {
+		processDevices(config, state, false)
+	})
+
+	// 95°C lands in the last (unbounded) range at 70%: 70*255/100 = 178 on the
+	// driver's 0-255 contract. Emergency would be 255.
+	got, err := readIntFile(filepath.Join(devDir, "pwm1"))
+	if err != nil {
+		t.Fatalf("reading pwm1: %v", err)
+	}
+	if got != 178 {
+		t.Errorf("pwm1 = %d, want 178 (70%%): an hwmon source must never trigger critical-temp", got)
+	}
+}
+
+// hwmon channels are 1-based: channel N drives pwmN, matching sysfs.
+func TestLoadConfiguration_HwmonChannelsAreOneBased(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	err := os.WriteFile(path, []byte("fans:\n  - hwmon: it8686_80060607\n    channels: [0]\n    source: it8686_80060607:temp1_input\n    mode: manual\n    speed: 100\n"), 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = loadConfiguration(path)
+	if err == nil || !strings.Contains(err.Error(), "1-based") {
+		t.Fatalf("loadConfiguration err = %v, want rejection mentioning 1-based", err)
+	}
+}
+
+func TestResolveHwmonDirs_FakeTree(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(dirname, content string) {
+		sub := filepath.Join(dir, dirname)
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", sub, err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "name"), []byte(content+"\n"), 0o644); err != nil {
+			t.Fatalf("writing name: %v", err)
+		}
+	}
+	mk("hwmon0", "it8686_80060607")
+	mk("hwmon1", "nvme")
+	mk("hwmon2", "it8686_80060607") // duplicate name: first directory wins
+
+	dirs, err := resolveHwmonDirs(dir)
+	if err != nil {
+		t.Fatalf("resolveHwmonDirs: %v", err)
+	}
+	if len(dirs) != 2 {
+		t.Fatalf("resolveHwmonDirs = %v, want 2 unique names", dirs)
+	}
+	if got := dirs["it8686_80060607"]; got != filepath.Join(dir, "hwmon0") {
+		t.Errorf("it8686_80060607 -> %q, want the first match %q", got, filepath.Join(dir, "hwmon0"))
+	}
+	if got := dirs["nvme"]; got != filepath.Join(dir, "hwmon1") {
+		t.Errorf("nvme -> %q, want %q", got, filepath.Join(dir, "hwmon1"))
+	}
+
+	// A missing class path yields an empty map, not an error.
+	dirs, err = resolveHwmonDirs(filepath.Join(dir, "does-not-exist"))
+	if err != nil {
+		t.Errorf("resolveHwmonDirs on a missing tree: %v", err)
+	}
+	if len(dirs) != 0 {
+		t.Errorf("resolveHwmonDirs on a missing tree = %v, want empty", dirs)
+	}
+}
+
+func TestLoadConfiguration_CurveKeysUnderGpusRejected(t *testing.T) {
+	// The old shape (curve keys under gpus:) must fail loudly, not silently
+	// lose its fan control.
+	for _, key := range []string{"temperature-ranges", "curve", "min-fan-speed"} {
+		configPath := createTempConfig(t, fmt.Sprintf(`update-ms: 5
+gpus:
+  - uuid: GPU-test-0001
+    %s: %s
+`, key, map[string]string{"temperature-ranges": "", "curve": "step", "min-fan-speed": "20"}[key]))
+		if _, err := loadConfiguration(configPath); err == nil {
+			t.Errorf("gpus: entry with %q should be rejected", key)
+		} else if !strings.Contains(err.Error(), key) {
+			t.Errorf("error should name the offending key %q: %v", key, err)
+		}
 	}
 }

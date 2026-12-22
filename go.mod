@@ -1,4 +1,4 @@
-module github.com/ZanMax/nvidia-fan-control
+module github.com/poltsy/curve-commander
 
 go 1.21
 

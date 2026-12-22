@@ -1,41 +1,91 @@
+# global settings, every temperature sensor is looked at sensor-samples times
+# over update-ms to smooth out noise, see smoothing in sources: below.
 update-ms: 1500
 sensor-samples: 3
 
-# GPUs can share these ranges
-default-ranges: &ranges
-  - max: 40
-    fan: 30
-    hysteresis-up: 5
-  - max: 60
-    fan: 40
-    hysteresis-down: 3
-  - max: 80 # for the last range the upper limit is actually set by critical-temp
-    fan: 70
-    hysteresis-down: 3
+# shared temperature source; any fan's source: can be a bare address:
+# gpu:<uuid> | <hwmon-name>:<filename> | /absolute/path/to/hwmon
+sources:
+   cpu:
+     hwmon: k10temp     # device name: contents of /sys/class/hwmon/hwmon*/name
+     file: temp1_input  # temperature file in that device's dir
+     smoothing: median  # mean or median (default median)
+     power: /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj
+#                       # energy counter for min-hold-w
 
-# find the UUIDs from --list-gpus, or use --write-config
+# Named curves: the temp→% SHAPE only. Can be referenced by any entry in
+# the fans: section below.
+curves:
+  shared: # pick a name for the range
+    temperature-ranges:
+      - max: 40 # min is the previous max, first min is floor-temperature
+        fan: 30
+      - max: 80 # for a GPU with a gpus: entry the last range's top is
+        fan: 70 # actually clamped by critical-temp
+    curve: gcurve
+    gamma: 1.7
+
+  case-fans:
+    # step is the only mode with hysteresis: a range is left upward only
+    # above max + hysteresis-up, and back downward only below the previous
+    # range's max - hysteresis-down, so borderline temps don't flap.
+    curve: step
+    temperature-ranges:
+      - max: 50
+        fan: 30
+        hysteresis-up: 5
+        hysteresis-down: 5
+      - max: 70
+        fan: 60
+        hysteresis-up: 5
+        hysteresis-down: 5
+      - max: 90
+        fan: 100
+
+# Card-level actions only: what is NOT fan speed. Curve/fan-speed keys moved
+# to fans: and are a validation error here.
 gpus:
   - uuid: GPU-REPLACE-ME01...
-    temperature-ranges: *ranges
+    critical-temp: 86
+    kill-processes: false
+    limit-power: 425
   - uuid: GPU-REPLACE-ME02...
     critical-temp: 86
     kill-processes: false
     limit-power: 425
+
+# Fans: one uniform item type, flat keys. Exactly one of gpu:/hwmon: says
+# which physical fan(s); a gpu item implies all its fans and its own temp,
+# an hwmon item needs channels: (1-based pwmN numbers) and an explicit source:.
+fans:
+  - gpu: GPU-REPLACE-ME01...
+    curve-ref: shared
     min-fan-speed: 10
-    curve: gcurve
-    gamma: 1.7
     # negative offsets will not override min-fan-speed
     fan-offset: [-2, 1]
     min-hold-s: 60
-    min-hold-w: 25
-    temperature-ranges:
-      - max: 15
+    min-hold-w: 25 # gated on the source GPU's board power
+
+  # Motherboard header fans tracked off the GPU's temperature instead of a
+  # case sensor: name from --list-hwmon, channels are the pwmN file numbers.
+  - hwmon: it8686_80060607
+    channels: [1, 2]
+    source: gpu:GPU-REPLACE-ME01...
+    curve-ref: case-fans
+    min-fan-speed: 20
+
+  - hwmon: it8686_80060607
+    channels: [3, 4]
+    source: cpu
+    min-fan-speed: 0
+    curve: gcurve
+    gamma: 3.5
+    temperature-ranges:  # curve points can be defined in-line
+      - max: 1
         fan: 1
-      - max: 45
-        fan: 50
-      - max: 83
-        fan: 85
-      - max: 86
-        fan: 100
+      - max: 85
+        fan: 45
+      - max: 95
+        fan: 60
 
 # Feed the config file into --read-config to validate and preview the curve

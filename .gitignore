@@ -24,4 +24,4 @@ go.work.sum
 # env file
 .env
 .DS_Store
-nvidia-fan-control
+curve-commander

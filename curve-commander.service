@@ -1,13 +1,13 @@
 [Unit]
-Description=NVIDIA Fan Control - GPU fan speed manager
+Description=CurveCommander - fan speed manager (GPU + motherboard)
 # Give up after 3 quick failures
 StartLimitIntervalSec=120
 StartLimitBurst=3
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/nvidia-fan-control
-WorkingDirectory=/etc/nvidia-fan-control
+ExecStart=/usr/local/bin/curve-commander
+WorkingDirectory=/etc/curve-commander
 StandardOutput=journal
 StandardError=journal
 Restart=on-failure
