@@ -113,7 +113,7 @@ Stops and removes the service, the unit and the binary files.
 
 ### Fields
 
-Use `curve-commander --write-config > config.yaml` to generate a config with one entry per detected GPU, UUIDs already filled in. A complete, commented reference config lives in `config.example.yaml`.
+Use `curve-commander --write-config > config.yaml` to generate a config with one entry per detected GPU, UUIDs already filled in.
 
 ### Set daemon-wide
 
@@ -150,6 +150,7 @@ Use `curve-commander --write-config > config.yaml` to generate a config with one
       - **`hysteresis`** (int, optional): Deadband in °C to prevent fan oscillation when temperature hovers at a boundary. Applied to **both** directions unless overridden per direction.
       - **`hysteresis-up`** (int, optional): Optional per-direction override: deadband in °C applied when temperature **rises** into a hotter range. Set to `0` to make rising transitions immediate regardless of `hysteresis`. Must be ≥ 0.
       - **`hysteresis-down`** (int, optional): Optional per-direction override: deadband in °C applied when temperature **falls** into a cooler range. Set to `0` to make falling transitions immediate regardless of `hysteresis`. Must be ≥ 0.
+>    - **`inputs`** (list, optional): Mix several temperature sources into one fan: each input has its own `source:` and its own curve keys (`curve:`, `gamma:`, `temperature-ranges:` or `curve-ref:`), plus its own `floor-temperature:` and `min-hold-w:`. Each input turns its source's temperature into a percentage through its own curve; the fan runs at the **highest percentage any input demands**, the common case being case fans reacting to whichever of CPU or GPU is hotter, each source with its own idea of what counts as hot. With `inputs:` present, the entry's flat `source:` / `curve-ref:` / `temperature-ranges:` / `curve:` / `gamma:` / `floor-temperature:` / `min-hold-w:` keys are a validation error: they belong on the inputs. The fan-level `min-hold-s:`, `min-fan-speed:`, `fan-offset:` and `channels:` still apply to the whole fan. The flat form (no `inputs:`) remains exactly as documented above.
 ---
 ***YAML gotcha:*** integers with a leading zero are parsed as octal, so `min-fan-speed: 010` means 8, not 10.
 

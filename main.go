@@ -49,7 +49,7 @@ type Config struct {
 	Fans []FanConfig `yaml:"fans"`
 
 	// sourceList is the resolved, deduplicated list of distinct temperature
-	// sources every fan row references by index (FanConfig.sourceIdx). Built
+	// sources every input references by index (fanInput.sourceIdx). Built
 	// by validateConfig; row 0 exists even for a fans-only config so indices
 	// are never ambiguous.
 	sourceList []SourceSpec
@@ -113,9 +113,97 @@ type CurveGraph struct {
 	Gamma float64 `yaml:"gamma"`
 }
 
-// FanConfig is one flat fan item: either GPU or Hwmon which physical fan(s)
-// it drives; everything else describes how the fan translates its source
-// temperature into speed.
+// fanInput is one temperature input of a fan item: a source plus the curve
+// that turns that source's temperature into a demanded fan speed. A fan item
+// drives its channels at the max of its inputs' demanded speeds, so case fans
+// can react to whichever of CPU or GPU is hotter. The single-input form is
+// written flat on the FanConfig and folded into Inputs at validation time,
+// so after validation Inputs is the only place these live.
+type fanInput struct {
+	// Source is a name from sources: or a bare address string:
+	// gpu:<uuid> | <hwmon-name>:<filename> | /absolute/path/to/hwmon/temp/file
+	Source string `yaml:"source"`
+	// CurveRef names a graph in curves: resolved into the inline curve keys
+	// at validation time. Mutually exclusive with inline curve keys.
+	CurveRef string `yaml:"curve-ref"`
+	// Curve keys: the resolved temp→% shape of this input.
+	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges"`
+	Curve             string             `yaml:"curve"`
+	Gamma             float64            `yaml:"gamma"`
+	// FloorTemperature is the lowest temperature this input manages. Only when
+	// every sampled input is below its floor do the fans go to driver control.
+	FloorTemperature int `yaml:"floor-temperature"`
+	// MinHoldW is the minimum drop, in watts, from the level at the last fan-
+	// speed raise this input caused that must be observed before a decrease is
+	// allowed. The power comes from this input's source: NVML board power for
+	// gpu: sources, the sysfs counter at the source's power: address otherwise.
+	MinHoldW int `yaml:"min-hold-w"`
+	// Runtime state below is set during validation/resolution and mutated
+	// while monitoring; never read from YAML.
+	sourceIdx int        `yaml:"-"` // index into config.sourceList
+	resolved  SourceSpec `yaml:"-"`
+	hwIdx     int        `yaml:"-"` // NVML device index of a gpu: source; -1 = unresolved
+	disabled  bool       `yaml:"-"` // source unresolvable/unreadable: contributes nothing
+	// powerAtRaise is the W-gate state: source power in watts recorded when
+	// this input last raised the fan with a known power reading; 0 = never.
+	powerAtRaise int `yaml:"-"`
+}
+
+// cardAction returns the gpus: card action matching this input's gpu: source,
+// or nil when the source isn't a GPU or no card action names it.
+func (in *fanInput) cardAction(config Config) *CardAction {
+	if in.resolved.Kind != sourceGPU {
+		return nil
+	}
+	return cardActionForUUID(config, in.resolved.GPUUUID)
+}
+
+// demand maps this input's sampled temperature to the fan speed it demands:
+// curve evaluation, the item's min-fan-speed floor, then this input's min-hold-w
+// power gate. prevSpeed is the fan's last commanded speed (step mode uses it
+// for hysteresis inference); curPower (-1 = unknown) arms the W gate.
+func (in *fanInput) demand(prevSpeed, temp, minFanSpeed, curPower int) int {
+	var speed int
+	switch in.Curve {
+	case "scurve":
+		speed = curveSpeedForTemperature(temp, in.TemperatureRanges)
+	case "ramp":
+		speed = rampSpeedForTemperature(temp, in.TemperatureRanges)
+	case "gcurve":
+		speed = gcurveSpeedForTemperature(temp, in.TemperatureRanges, in.Gamma)
+	default:
+		speed = getFanSpeedForTemperature(temp, prevSpeed, in.TemperatureRanges)
+	}
+	if speed < minFanSpeed {
+		speed = minFanSpeed
+	}
+	return in.gateW(prevSpeed, speed, curPower)
+}
+
+// gateW applies this input's min-hold-w power gate: a raise records the
+// current power as the level that needed it; a decrease is held at prevSpeed
+// while the source power stays within MinHoldW watts of that level.
+// MinHoldW 0 never gates
+func (in *fanInput) gateW(prevSpeed, proposed, curPower int) int {
+	if in.MinHoldW <= 0 {
+		return proposed
+	}
+	if proposed > prevSpeed {
+		if curPower >= 0 {
+			in.powerAtRaise = curPower
+		}
+		return proposed
+	}
+	if in.powerAtRaise > 0 && curPower >= 0 && in.powerAtRaise-curPower < in.MinHoldW {
+		return prevSpeed
+	}
+	return proposed
+}
+
+// FanConfig is one fan item: exactly one of gpu:/hwmon: says which physical
+// fan(s) it drives; Inputs holds its temperature sources (one, written flat
+// on the item, or several, written as an inputs: list). The channels run at
+// the max of the inputs' demanded speeds.
 type FanConfig struct {
 	// GPU is the NVML UUID of the card whose fans this item drives; nil for
 	// hwmon items. Hwmon and GPU are mutually exclusive.
@@ -128,16 +216,20 @@ type FanConfig struct {
 	// file numbers on hwmon items. required; channel N drives pwmN, matching
 	// sysfs naming.
 	Channels []int `yaml:"channels"`
-	// Source is a name from sources: or a bare address string:
-	// gpu:<uuid> | <hwmon-name>:<filename> | /absolute/path/to/hwmon/temp/file
-	Source string `yaml:"source"`
-	// CurveRef names a graph in curves: resolved into the inline curve keys
-	// at validation time. Mutually exclusive with inline curve keys.
-	CurveRef string `yaml:"curve-ref"`
-	// Inline curve keys: the resolved temp→% shape
+	// Flat sugar for the single-input form: source:, curve-ref:, curve keys,
+	// floor-temperature: and min-hold-w:. Validation folds them into the one
+	// Inputs entry and zeroes them, so Inputs is the single source of truth.
+	Source            string             `yaml:"source"`
+	CurveRef          string             `yaml:"curve-ref"`
 	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges"`
 	Curve             string             `yaml:"curve"`
 	Gamma             float64            `yaml:"gamma"`
+	FloorTemperature  int                `yaml:"floor-temperature"`
+	MinHoldW          int                `yaml:"min-hold-w"`
+	// Inputs holds every temperature input of this fan: one entry for the flat
+	// form (folded in at validation), or one per inputs: entry when mixing. The
+	// channels run at the max of the inputs' demanded speeds.
+	Inputs []fanInput `yaml:"inputs"`
 	// MinFanSpeed is the lowest fan speed % the daemon commands for any
 	// channel of this item. Many fans have a stall point below which the fan
 	// stops.
@@ -146,25 +238,13 @@ type FanConfig struct {
 	// fixed percentage, applied after curve evaluation with the min-fan-speed
 	// floor re-imposed. Extra entries are ignored, missing = 0.
 	FanOffset []int `yaml:"fan-offset"`
-	// FloorTemperature is the lowest temperature the daemon manages for this
-	// item. Below it the fan is set to driver/firmware control.
-	FloorTemperature int `yaml:"floor-temperature"`
-	MinHoldS         int `yaml:"min-hold-s"`
-	// MinHoldW is the minimum drop, in watts, from the level at the last fan-
-	// speed raise that must be observed before a decrease is allowed. The
-	// power comes from the fan's source: NVML board power for gpu: sources,
-	// the sysfs counter at the source's power: address otherwise.
-	MinHoldW int `yaml:"min-hold-w"`
-	// sourceIdx indexes config.sourceList; -1 means the source could not be
-	// resolved and this item is never written. Set during
-	// validation/resolution.
-	sourceIdx int `yaml:"-"`
-	// resolvedSource is the item's resolved temperature source. runtime
-	// fields below are startup-resolved; disabled items are never written.
-	resolvedSource SourceSpec `yaml:"-"`
-	hwIdx          int        `yaml:"-"` // NVML device index for gpu items; -1 = not resolved
-	channelCount   int        `yaml:"-"` // number of physical channels driven
-	disabled       bool       `yaml:"-"`
+	MinHoldS  int   `yaml:"min-hold-s"`
+	// Runtime fields below are startup-resolved; disabled items are never
+	// written. hwIdx is the NVML index of the item's gpu identity (which card's
+	// fans are driven), independent of where the inputs read temperature from.
+	hwIdx        int  `yaml:"-"`
+	channelCount int  `yaml:"-"`
+	disabled     bool `yaml:"-"`
 	// sysfsDir is the resolved hwmon directory for hwmon items; "" otherwise.
 	sysfsDir string `yaml:"-"`
 	// pwmEnableMemo tracks the sysfs manual-mode bookkeeping per channel: the
@@ -676,24 +756,28 @@ func validateConfig(config Config) (Config, error) {
 			return config, err
 		}
 	}
-	// Cross-checks between a gpu fan's ranges and the card action governing
+	// Cross-checks between a gpu input's ranges and the card action governing
 	// its source: degenerate configs that span the gpus:/fans: split.
 	for i := range config.Fans {
 		f := &config.Fans[i]
-		ca := f.cardAction(config)
-		if ca == nil {
-			continue
-		}
-		// Degenerate-but-valid, warned about rather than rejected: step mode
-		// only. There, critical-temp at or below the first range's max makes
-		// later ranges unreachable; in eased modes speed is a pure function of
-		// temperature, so every range stays reachable and critical merely caps
-		// the top. (Ranges are known non-empty: validateFanItem passed.)
-		if f.Curve == "step" && ca.CriticalTemp <= f.TemperatureRanges[0].MaxTemperature {
-			log.Printf("WARN: fans[%d]: critical-temp (%d°C) is at or below the first range's max (%d°C): later ranges are unreachable.", i, ca.CriticalTemp, f.TemperatureRanges[0].MaxTemperature)
-		}
-		if f.FloorTemperature >= ca.CriticalTemp {
-			return config, fmt.Errorf("fans[%d]: floor-temperature (%d°C) must be below critical-temp (%d°C) of the card action governing its source", i, f.FloorTemperature, ca.CriticalTemp)
+		for j := range f.Inputs {
+			in := &f.Inputs[j]
+			ca := in.cardAction(config)
+			if ca == nil {
+				continue
+			}
+			iprefix := inputPrefix(fmt.Sprintf("fans[%d]", i), j, len(f.Inputs))
+			// Degenerate-but-valid, warned about rather than rejected: step mode
+			// only. There, critical-temp at or below the first range's max makes
+			// later ranges unreachable; in eased modes speed is a pure function of
+			// temperature, so every range stays reachable and critical merely caps
+			// the top. (Ranges are known non-empty: validateFanInput passed.)
+			if in.Curve == "step" && ca.CriticalTemp <= in.TemperatureRanges[0].MaxTemperature {
+				log.Printf("WARN: %s: critical-temp (%d°C) is at or below the first range's max (%d°C): later ranges are unreachable.", iprefix, ca.CriticalTemp, in.TemperatureRanges[0].MaxTemperature)
+			}
+			if in.FloorTemperature >= ca.CriticalTemp {
+				return config, fmt.Errorf("%s: floor-temperature (%d°C) must be below critical-temp (%d°C) of the card action governing its source", iprefix, in.FloorTemperature, ca.CriticalTemp)
+			}
 		}
 	}
 	if len(config.Fans) == 0 && len(config.GPUs) == 0 {
@@ -719,9 +803,21 @@ func validateCardAction(g *CardAction, idx int) error {
 	return nil
 }
 
+// inputPrefix labels errors from a fan item's inputs: the bare fan prefix for
+// the single-input form (keeping flat-form messages exactly as before), an
+// inputs[%d] suffix when the item mixes several sources.
+func inputPrefix(base string, j, n int) string {
+	if n > 1 {
+		return fmt.Sprintf("%s inputs[%d]", base, j)
+	}
+	return base
+}
+
 // validateFanItem resolves one fans: entry in place: curve-ref expansion,
 // source resolution and every cross-field check. After it succeeds the item
-// is fully normalized (curve mode, gamma, ranges contiguity, sourceIdx).
+// is fully normalized (curve mode, gamma, ranges contiguity, sourceIdx) and
+// the flat source/curve sugar has been folded into Inputs as the single place
+// those exist from here on.
 func validateFanItem(config *Config, idx int) error {
 	f := &config.Fans[idx]
 	identity := 0
@@ -757,59 +853,95 @@ func validateFanItem(config *Config, idx int) error {
 		return fmt.Errorf("%s: hwmon items require channels: (which pwmN headers to drive)", prefix)
 	}
 
-	// Source resolution: gpu items default to their own GPU's temperature.
-	sourceRef := strings.TrimSpace(f.Source)
-	if f.GPU != nil && sourceRef == "" {
-		sourceRef = "gpu:" + strings.TrimSpace(*f.GPU)
-	}
-	spec, err := resolveSourceRef(sourceRef, config.Sources)
-	if err != nil {
-		return fmt.Errorf("%s: source: %w", prefix, err)
+	// The mixing form has its source and curve keys on each inputs: entry;
+	// the flat sugar form must not mix the two shapes.
+	if len(f.Inputs) > 0 {
+		if f.Source != "" || f.CurveRef != "" || len(f.TemperatureRanges) > 0 || f.Curve != "" || f.Gamma != 0 || f.FloorTemperature != 0 || f.MinHoldW != 0 {
+			return fmt.Errorf("%s: with inputs: the flat source/curve keys (source:, curve-ref:, temperature-ranges:, curve:, gamma:, floor-temperature:, min-hold-w:) belong on each inputs: entry, not on the fan", prefix)
+		}
+	} else {
+		// Fold the flat form into the one-input mixing form so every later path
+		// sees a single shape.
+		f.Inputs = []fanInput{{
+			Source:            f.Source,
+			CurveRef:          f.CurveRef,
+			TemperatureRanges: f.TemperatureRanges,
+			Curve:             f.Curve,
+			Gamma:             f.Gamma,
+			FloorTemperature:  f.FloorTemperature,
+			MinHoldW:          f.MinHoldW,
+		}}
+		f.Source, f.CurveRef, f.TemperatureRanges, f.Curve, f.Gamma, f.FloorTemperature, f.MinHoldW = "", "", nil, "", 0, 0, 0
 	}
 
-	// min-hold-w gates on the source's power; a source that supplies none can
-	// never release a hold, so asking for it is a config mistake.
-	if f.MinHoldW > 0 && !spec.suppliesPower() {
-		return fmt.Errorf("%s: min-hold-w is set but the source %q supplies no power (gpu: sources supply NVML board power; sysfs sources need a power: address in sources:)", prefix, sourceRef)
+	for j := range f.Inputs {
+		if err := validateFanInput(config, f, prefix, j); err != nil {
+			return err
+		}
 	}
 
 	if f.MinHoldS < 0 {
 		log.Printf("WARN: %s: min-hold-s is negative, clamping to 0 (hold disabled).", prefix)
 		f.MinHoldS = 0
 	}
-	if f.MinHoldW < 0 {
-		log.Printf("INFO: %s: min-hold-w is negative (%d); using its magnitude %d.", prefix, f.MinHoldW, -f.MinHoldW)
-		f.MinHoldW = -f.MinHoldW
-	}
 	if f.MinFanSpeed < 0 || f.MinFanSpeed > 100 {
 		log.Printf("WARN: %s: min-fan-speed (%d) is outside 0-100, clamping.", prefix, f.MinFanSpeed)
 		f.MinFanSpeed = max(0, min(100, f.MinFanSpeed))
 	}
-	if f.FloorTemperature < 0 {
-		log.Printf("WARN: %s: floor-temperature is negative, clamping to %d.", prefix, firstRangeFloorC)
-		f.FloorTemperature = firstRangeFloorC
+	return nil
+}
+
+// validateFanInput resolves one input of a fan item in place: source
+// resolution, curve-ref expansion, curve-key validation and the runtime
+// bookkeeping (sourceIdx, resolved spec). A gpu item's input with no source:
+// defaults to its own card's temperature.
+func validateFanInput(config *Config, f *FanConfig, prefix string, j int) error {
+	in := &f.Inputs[j]
+	iprefix := inputPrefix(prefix, j, len(f.Inputs))
+
+	sourceRef := strings.TrimSpace(in.Source)
+	if f.GPU != nil && sourceRef == "" {
+		sourceRef = "gpu:" + strings.TrimSpace(*f.GPU)
+	}
+	spec, err := resolveSourceRef(sourceRef, config.Sources)
+	if err != nil {
+		return fmt.Errorf("%s: source: %w", iprefix, err)
 	}
 
-	if f.CurveRef != "" {
-		if len(f.TemperatureRanges) > 0 || f.Curve != "" || f.Gamma != 0 {
-			return fmt.Errorf("%s: curve-ref and inline curve keys are mutually exclusive", prefix)
-		}
-		graph, ok := config.Curves[f.CurveRef]
-		if !ok {
-			return fmt.Errorf("%s: curve-ref (%q) does not name a graph in curves:", prefix, f.CurveRef)
-		}
-		f.TemperatureRanges = slices.Clone(graph.TemperatureRanges)
-		f.Curve = graph.Curve
-		f.Gamma = graph.Gamma
+	// min-hold-w gates on the source's power; a source that supplies none can
+	// never release a hold, so asking for it is a config mistake.
+	if in.MinHoldW > 0 && !spec.suppliesPower() {
+		return fmt.Errorf("%s: min-hold-w is set but the source %q supplies no power (gpu: sources supply NVML board power; sysfs sources need a power: address in sources:)", iprefix, sourceRef)
 	}
-	if err := validateCurveKeys(&f.TemperatureRanges, &f.Curve, &f.Gamma, f.FloorTemperature, prefix); err != nil {
+	if in.MinHoldW < 0 {
+		log.Printf("INFO: %s: min-hold-w is negative (%d); using its magnitude %d.", iprefix, in.MinHoldW, -in.MinHoldW)
+		in.MinHoldW = -in.MinHoldW
+	}
+	if in.FloorTemperature < 0 {
+		log.Printf("WARN: %s: floor-temperature is negative, clamping to %d.", iprefix, firstRangeFloorC)
+		in.FloorTemperature = firstRangeFloorC
+	}
+
+	if in.CurveRef != "" {
+		if len(in.TemperatureRanges) > 0 || in.Curve != "" || in.Gamma != 0 {
+			return fmt.Errorf("%s: curve-ref and inline curve keys are mutually exclusive", iprefix)
+		}
+		graph, ok := config.Curves[in.CurveRef]
+		if !ok {
+			return fmt.Errorf("%s: curve-ref (%q) does not name a graph in curves:", iprefix, in.CurveRef)
+		}
+		in.TemperatureRanges = slices.Clone(graph.TemperatureRanges)
+		in.Curve = graph.Curve
+		in.Gamma = graph.Gamma
+	}
+	if err := validateCurveKeys(&in.TemperatureRanges, &in.Curve, &in.Gamma, in.FloorTemperature, iprefix); err != nil {
 		return err
 	}
 
-	f.sourceIdx = addSource(config, spec)
-	f.resolvedSource = spec
-	f.hwIdx = -1
-	f.disabled = false
+	in.sourceIdx = addSource(config, spec)
+	in.resolved = spec
+	in.hwIdx = -1
+	in.disabled = false
 	return nil
 }
 
@@ -1301,16 +1433,14 @@ type daemonState struct {
 }
 
 // newDaemonState sizes all per-fan-row state from the resolved config: the
-// hold tracker's windows and power gates come from each fan item's min-hold-s
-// / min-hold-w, and prevFanSpeeds starts at -1 (unknown) everywhere.
+// hold tracker's windows come from each fan item's min-hold-s, and
+// prevFanSpeeds starts at -1 (unknown) everywhere.
 func newDaemonState(config Config, managedByIndex []int, fanCounts []int) *daemonState {
 	rows := len(config.Fans)
 	holdS := make([]int, rows)
-	holdW := make([]int, rows)
 	chans := make([]int, rows)
 	for i, f := range config.Fans {
 		holdS[i] = f.MinHoldS
-		holdW[i] = f.MinHoldW
 		chans[i] = f.channelCount
 	}
 	s := &daemonState{
@@ -1321,7 +1451,7 @@ func newDaemonState(config Config, managedByIndex []int, fanCounts []int) *daemo
 		floorAuto:      make([]bool, rows),
 		sources:        make([]sourceRuntime, len(config.sourceList)),
 		killAttempts:   make(map[uint32]time.Time),
-		hold:           newSpeedHoldTracker(holdS, holdW, rows, chans),
+		hold:           newSpeedHoldTracker(holdS, rows, chans),
 	}
 	// Every speed starts -1 (unknown): step-mode range inference then maps
 	// the first cycle's temperature straight to its range. run() upgrades
@@ -1358,11 +1488,14 @@ func cardActionForUUID(config Config, uuid string) *CardAction {
 }
 
 // resolveFanRows resolves each fans: entry's runtime identity in place: the
-// NVML hardware index and channel count for gpu sources, the sysfs directory
-// and enable memo for hwmon items. Entries whose identity cannot be resolved
-// (unknown UUID, missing hwmon name, unreadable source file, fanless GPU the
-// item itself would drive) are disabled with a deduped warning: their channels
-// are never written, so they stay in whatever state BIOS/EC left them.
+// NVML hardware index and channel count for gpu items, the sysfs directory and
+// enable memo for hwmon items. Identity (which physical fan(s) are driven) is
+// resolved from the item's gpu:/hwmon:, independently of where its inputs read
+// temperature from since a hwmon pwm fan can follow a gpu: source and a gpu item
+// can watch an hwmon sensor. Each input's source resolves on its own: an
+// unresolvable source disables that input alone; the item is disabled when its
+// identity does not resolve or no input is left. Disabled channels are never
+// written, so they stay in whatever state BIOS/EC left them.
 func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string]string, fanCounts []int) {
 	for i := range config.Fans {
 		f := &config.Fans[i]
@@ -1372,71 +1505,104 @@ func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string
 		f.pwmEnableMemo = nil
 		f.pwmManualSet = nil
 
-		switch f.resolvedSource.Kind {
-		case sourceGPU:
-			idx, ok := uuidIdx[f.resolvedSource.GPUUUID]
+		switch {
+		case f.GPU != nil:
+			idx, ok := uuidIdx[strings.TrimSpace(*f.GPU)]
 			if !ok {
-				dedupedLog.logf("WARN: fans[%d]: source %q matches no NVIDIA device on this system; disabling the entry (its channels are left to driver/EC control).", i, f.resolvedSource.describe())
+				dedupedLog.logf("WARN: fans[%d]: GPU %s matches no NVIDIA device on this system; disabling the entry (its channels are left to driver/EC control).", i, strings.TrimSpace(*f.GPU))
 				f.disabled = true
 				continue
 			}
 			f.hwIdx = idx
-			if f.GPU != nil {
-				// A gpu item drives its own card's fans: with no controllable
-				// fans on that card there is nothing to command.
-				nvmlFans := 0
-				if idx < len(fanCounts) {
-					nvmlFans = fanCounts[idx]
-				}
-				if len(f.Channels) == 0 && nvmlFans == 0 {
-					dedupedLog.logf("WARN: fans[%d]: GPU %d (%s) reports no controllable fans (passively cooled or unsupported); disabling the entry.", i, idx, f.resolvedSource.describe())
-					f.disabled = true
-					continue
-				}
+			// A gpu item drives its own card's fans: with no controllable fans
+			// on that card there is nothing to command.
+			nvmlFans := 0
+			if idx < len(fanCounts) {
+				nvmlFans = fanCounts[idx]
+			}
+			if len(f.Channels) == 0 && nvmlFans == 0 {
+				dedupedLog.logf("WARN: fans[%d]: GPU %d (%s) reports no controllable fans (passively cooled or unsupported); disabling the entry.", i, idx, strings.TrimSpace(*f.GPU))
+				f.disabled = true
+				continue
 			}
 			if len(f.Channels) > 0 {
 				f.channelCount = len(f.Channels)
 			} else {
 				f.channelCount = fanCounts[f.hwIdx]
 			}
-		case sourceHwmon, sourcePath:
-			path := ""
-			if f.resolvedSource.Kind == sourceHwmon {
-				var ok bool
-				f.sysfsDir, ok = hwmonDirs[*f.Hwmon]
-				if !ok {
-					dedupedLog.logf("WARN: fans[%d]: hwmon %q has no directory under /sys/class/hwmon (is the driver loaded?); disabling the entry.", i, *f.Hwmon)
-					f.disabled = true
-					continue
-				}
-				path = filepath.Join(f.sysfsDir, f.resolvedSource.File)
-			} else {
-				path = f.resolvedSource.Path
-			}
-			f.channelCount = len(f.Channels)
-			// Check the source reads now: an entry that cannot read its source
-			// would otherwise warn every cycle and do nothing forever.
-			if _, err := readIntFile(path); err != nil {
-				dedupedLog.logf("WARN: fans[%d]: source %q is unreadable (%v); disabling the entry.", i, f.resolvedSource.describe(), err)
+		default: // hwmon item: drives pwmN channels of one hwmon device
+			var ok bool
+			f.sysfsDir, ok = hwmonDirs[*f.Hwmon]
+			if !ok {
+				dedupedLog.logf("WARN: fans[%d]: hwmon %q has no directory under /sys/class/hwmon (is the driver loaded?); disabling the entry.", i, *f.Hwmon)
 				f.disabled = true
 				continue
 			}
-			if f.Hwmon != nil {
-				// Memo the startup enable values so floor transitions and
-				// shutdown can restore firmware/EC control.
-				f.pwmEnableMemo = make([]int, f.channelCount)
-				f.pwmManualSet = make([]bool, f.channelCount)
-				for c := range f.pwmEnableMemo {
-					f.pwmEnableMemo[c] = -1
-					if v, err := readIntFile(filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d_enable", f.pwmFileN(c)))); err == nil {
-						f.pwmEnableMemo[c] = v
-					}
+			f.channelCount = len(f.Channels)
+			// Memo the startup enable values so floor transitions and shutdown
+			// can restore firmware/EC control.
+			f.pwmEnableMemo = make([]int, f.channelCount)
+			f.pwmManualSet = make([]bool, f.channelCount)
+			for c := range f.pwmEnableMemo {
+				f.pwmEnableMemo[c] = -1
+				if v, err := readIntFile(filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d_enable", f.pwmFileN(c)))); err == nil {
+					f.pwmEnableMemo[c] = v
 				}
 			}
 		}
 
+		for j := range f.Inputs {
+			resolveFanInput(config, f, hwmonDirs, uuidIdx, i, j)
+		}
+		alive := false
+		for j := range f.Inputs {
+			if !f.Inputs[j].disabled {
+				alive = true
+				break
+			}
+		}
+		if !alive {
+			f.disabled = true
+		}
+
 		if extra := len(f.FanOffset) - f.channelCount; extra > 0 && !f.disabled {
 			dedupedLog.logf("WARN: fans[%d]: fan-offset lists %d more entries than the %d channel(s) it drives; extras ignored.", i, extra, f.channelCount)
+		}
+	}
+}
+
+// resolveFanInput resolves one input's source against the live system: gpu
+// sources need a matching NVML device, hwmon/path sources need their temp file
+// to read now. An input whose source cannot be resolved is disabled: it
+// contributes nothing instead of warning every cycle.
+func resolveFanInput(config *Config, f *FanConfig, hwmonDirs map[string]string, uuidIdx map[string]int, i, j int) {
+	in := &f.Inputs[j]
+	in.disabled = false
+	switch in.resolved.Kind {
+	case sourceGPU:
+		idx, ok := uuidIdx[in.resolved.GPUUUID]
+		if !ok {
+			dedupedLog.logf("WARN: fans[%d]: input source %q matches no NVIDIA device on this system; disabling that input.", i, in.resolved.describe())
+			in.disabled = true
+			return
+		}
+		in.hwIdx = idx
+	case sourceHwmon, sourcePath:
+		path := in.resolved.Path
+		if in.resolved.Kind == sourceHwmon {
+			dir, ok := hwmonDirs[in.resolved.Hwmon]
+			if !ok {
+				dedupedLog.logf("WARN: fans[%d]: input source hwmon %q has no directory under /sys/class/hwmon (is the driver loaded?); disabling that input.", i, in.resolved.Hwmon)
+				in.disabled = true
+				return
+			}
+			path = filepath.Join(dir, in.resolved.File)
+		}
+		// Check the source reads now: an input that cannot read its source
+		// would otherwise warn every cycle and do nothing forever.
+		if _, err := readIntFile(path); err != nil {
+			dedupedLog.logf("WARN: fans[%d]: input source %q is unreadable (%v); disabling that input.", i, in.resolved.describe(), err)
+			in.disabled = true
 		}
 	}
 }
@@ -1645,69 +1811,32 @@ func (s *daemonState) killGPUProcesses(device nvml.Device, deviceIdx int) {
 	}
 }
 
-// speedHoldTracker gates fan speed decreases two ways: a minimum hold time
-// (min-hold-s) since the last raise, and optionally a minimum board-power drop
-// (min-hold-w) from the level the last raise served. Stable power means stable
-// heat: dropping the fan speed would only make temperature climb again, so the
-// drop waits until the load has actually gone away.
+// speedHoldTracker gates fan speed decreases by time: a minimum hold
+// (min-hold-s) since the last raise, per channel. The min-hold-w power gate
+// is a property of each temperature input (fanInput.gateW), not of the fan.
 type speedHoldTracker struct {
 	minHold   []time.Duration // per device index; 0 disables the hold
-	minHoldW  []int           // per device index; 0 disables the power gate
 	lastRaise [][]time.Time   // [device][fan]; zero value = never raised
-	// curPower[i] is the latest average board power for device i in watts, or
-	// -1 when unknown (no reading yet, unreadable, or counter reset). The
-	// power gate only ever blocks on a known value.
-	curPower []int
-	// powerAtRaise[i] is the board power in watts recorded when device i's
-	// speed was last raised with a known power reading; 0 = no such raise yet.
-	powerAtRaise []int
 }
 
-func newSpeedHoldTracker(minHoldSeconds []int, minHoldW []int, count int, fanCounts []int) *speedHoldTracker {
+func newSpeedHoldTracker(minHoldSeconds []int, count int, fanCounts []int) *speedHoldTracker {
 	lastRaise := make([][]time.Time, count)
 	minHold := make([]time.Duration, count)
-	holdW := make([]int, count)
-	curPower := make([]int, count)
-	powerAtRaise := make([]int, count)
-	for i := range curPower {
-		curPower[i] = -1 // unknown until the first power reading
-	}
-	copy(holdW, minHoldW) // nil or short input leaves the gate disabled
 	for i := 0; i < count; i++ {
 		lastRaise[i] = make([]time.Time, fanCounts[i])
 		minHold[i] = time.Duration(minHoldSeconds[i]) * time.Second
 	}
-	return &speedHoldTracker{minHold: minHold, minHoldW: holdW, lastRaise: lastRaise, curPower: curPower, powerAtRaise: powerAtRaise}
-}
-
-// setPower records device i's latest average board power in watts; known=false
-// marks it unknown, which disables the power gate for that device.
-func (t *speedHoldTracker) setPower(deviceIdx, watts int, known bool) {
-	if known {
-		t.curPower[deviceIdx] = watts
-	} else {
-		t.curPower[deviceIdx] = -1
-	}
+	return &speedHoldTracker{minHold: minHold, lastRaise: lastRaise}
 }
 
 // Raises always pass through and reset the hold window; drops are allowed once
-// the window has elapsed and, when min-hold-w is set, once board power has
-// dropped by at least that many watts from the level the last raise served.
+// the window has elapsed.
 func (t *speedHoldTracker) resolve(deviceIdx, fanIdx, prevSpeed, proposed int, now time.Time) int {
 	if proposed > prevSpeed {
 		t.lastRaise[deviceIdx][fanIdx] = now
-		if t.curPower[deviceIdx] >= 0 {
-			t.powerAtRaise[deviceIdx] = t.curPower[deviceIdx]
-		}
 		return proposed
 	}
 	if proposed < prevSpeed && t.minHold[deviceIdx] > 0 && now.Sub(t.lastRaise[deviceIdx][fanIdx]) < t.minHold[deviceIdx] {
-		return prevSpeed
-	}
-	// min-hold-w: hold the raised speed while power stays at the level that
-	// needed it; only a real load drop (>= min-hold-w watts) releases it.
-	if proposed < prevSpeed && t.minHoldW[deviceIdx] > 0 && t.curPower[deviceIdx] >= 0 && t.powerAtRaise[deviceIdx] > 0 &&
-		t.powerAtRaise[deviceIdx]-t.curPower[deviceIdx] < t.minHoldW[deviceIdx] {
 		return prevSpeed
 	}
 	return proposed
@@ -1814,18 +1943,45 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 
 	for i := range config.Fans {
 		f := &config.Fans[i]
-		if f.disabled || f.sourceIdx < 0 || !sampled[f.sourceIdx] {
+		if f.disabled {
 			continue
 		}
-		temp := temps[f.sourceIdx]
+
+		// Survey this cycle's inputs once: which sampled, whether any tripped
+		// emergency cooling, whether any is at or above its floor, and the
+		// hottest sampled temperature (for the log lines below).
+		sampledCount, aboveFloor, criticalIdx, hottest := 0, 0, -1, math.MinInt
+		for j := range f.Inputs {
+			in := &f.Inputs[j]
+			if in.disabled || in.sourceIdx < 0 || !sampled[in.sourceIdx] {
+				continue
+			}
+			sampledCount++
+			temp := temps[in.sourceIdx]
+			if temp > hottest {
+				hottest = temp
+			}
+			if criticalIdx < 0 {
+				if card := in.cardAction(config); card != nil && temp >= card.CriticalTemp {
+					criticalIdx = j
+				}
+			}
+			if temp >= in.FloorTemperature {
+				aboveFloor++
+			}
+		}
+		if sampledCount == 0 {
+			continue // nothing sampled this cycle: the fans keep their last state
+		}
 
 		// Precedence chain: critical-temp overrides the floor's firmware
 		// control, the floor overrides any configured ranges.
-		card := f.cardAction(config)
-		if card != nil && temp >= card.CriticalTemp {
+		if criticalIdx >= 0 {
+			in := &f.Inputs[criticalIdx]
+			card := in.cardAction(config)
 			if !s.criticalActive[i] {
 				s.criticalActive[i] = true
-				log.Printf("CRITICAL: fans[%d] source %q at %d°C is at or above critical-temp (%d°C)! Activating emergency cooling.", i, f.resolvedSource.describe(), temp, card.CriticalTemp)
+				log.Printf("CRITICAL: fans[%d] input %d source %q at %d°C is at or above critical-temp (%d°C)! Activating emergency cooling.", i, criticalIdx, in.resolved.describe(), temps[in.sourceIdx], card.CriticalTemp)
 			}
 			s.floorAuto[i] = false // manual control now owns the fans; floor tracking is stale
 			for c := 0; c < f.channelCount; c++ {
@@ -1840,7 +1996,7 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 				}
 			}
 			if card.KillProcesses {
-				s.killGPUProcesses(s.sources[f.sourceIdx].dev, f.hwIdx)
+				s.killGPUProcesses(s.sources[in.sourceIdx].dev, in.hwIdx)
 			} else {
 				dedupedLog.logf("INFO: kill-processes is disabled; running processes on the source GPU of fans[%d] are not terminated.", i)
 			}
@@ -1848,46 +2004,45 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 		}
 		s.criticalActive[i] = false
 
-		if temp < f.FloorTemperature {
-			// Below the configured floor the driver/firmware owns the fans;
-			// the daemon only watches. The release is commanded on the
-			// transition only, not every cycle.
+		if aboveFloor == 0 {
+			// Every sampled input is below its floor: the driver/firmware owns
+			// the fans, the daemon only watches. The release is commanded on
+			// the transition only, not every cycle.
 			if !s.floorAuto[i] {
 				s.floorAuto[i] = true
-				dedupedLog.logf("INFO: fans[%d] at %d°C is below floor-temperature (%d°C): leaving fan(s) to driver/firmware control.", i, temp, f.FloorTemperature)
+				dedupedLog.logf("INFO: fans[%d]: every source is below floor-temperature (hottest %d°C): leaving fan(s) to driver/firmware control.", i, hottest)
 				f.releaseToDriver()
 			}
 			continue
 		}
 		if s.floorAuto[i] {
-			// Back at or above the floor: resume manual control immediately, so
+			// Back at or above a floor: resume manual control immediately, so
 			// the first in-range speed is commanded even if it equals the stale
 			// last manual speed.
 			s.floorAuto[i] = false
 			forceUpdate = true
-			dedupedLog.logf("INFO: fans[%d] back at or above floor-temperature (%d°C): resuming manual fan control.", i, f.FloorTemperature)
-		}
-
-		if f.MinHoldW > 0 {
-			s.hold.setPower(i, power[f.sourceIdx], power[f.sourceIdx] >= 0)
+			dedupedLog.logf("INFO: fans[%d] back at or above floor-temperature: resuming manual fan control.", i)
 		}
 
 		for c := 0; c < f.channelCount; c++ {
-			var newFanSpeed int
-			switch f.Curve {
-			case "scurve":
-				newFanSpeed = curveSpeedForTemperature(temp, f.TemperatureRanges)
-			case "ramp":
-				newFanSpeed = rampSpeedForTemperature(temp, f.TemperatureRanges)
-			case "gcurve":
-				newFanSpeed = gcurveSpeedForTemperature(temp, f.TemperatureRanges, f.Gamma)
-			default:
-				newFanSpeed = getFanSpeedForTemperature(temp, s.prevFanSpeeds[i][c], f.TemperatureRanges)
+			// The fan runs the max of its inputs' demanded speeds: each input
+			// translates its own source's temperature through its own curve, and
+			// whichever demands more cooling wins. Step-mode hysteresis inference
+			// in every input sees the same last commanded speed.
+			best := 0
+			for j := range f.Inputs {
+				in := &f.Inputs[j]
+				if in.disabled || in.sourceIdx < 0 || !sampled[in.sourceIdx] {
+					continue
+				}
+				if temps[in.sourceIdx] < in.FloorTemperature {
+					continue // below this input's floor: it demands no manual speed
+				}
+				if demanded := in.demand(s.prevFanSpeeds[i][c], temps[in.sourceIdx], f.MinFanSpeed, power[in.sourceIdx]); demanded > best {
+					best = demanded
+				}
 			}
-			if newFanSpeed < f.MinFanSpeed {
-				newFanSpeed = f.MinFanSpeed
-			}
-			newFanSpeed = s.hold.resolve(i, c, s.prevFanSpeeds[i][c], newFanSpeed, time.Now())
+			newFanSpeed := s.hold.resolve(i, c, s.prevFanSpeeds[i][c], best, time.Now())
 			// The offset shifts only the commanded value: prevFanSpeeds stays in
 			// config space so step-mode range inference and the hold gates keep
 			// seeing the configured speeds.
@@ -1898,21 +2053,12 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 
 			if forceUpdate || newFanSpeed != s.prevFanSpeeds[i][c] {
 				if s.writeChannel(config, i, c, commanded) {
-					log.Printf("INFO: Updated fans[%d] channel %d: Temp=%d°C, PrevSpeed=%d%%, NewSpeed=%d%%", i, c, temp, s.prevFanSpeeds[i][c], commanded)
+					log.Printf("INFO: Updated fans[%d] channel %d: Temp=%d°C, PrevSpeed=%d%%, NewSpeed=%d%%", i, c, hottest, s.prevFanSpeeds[i][c], commanded)
 					s.prevFanSpeeds[i][c] = newFanSpeed
 				}
 			}
 		}
 	}
-}
-
-// cardAction returns the gpus: card action matching this fan's gpu: source, or
-// nil when the source isn't a GPU or no card action names it.
-func (f *FanConfig) cardAction(config Config) *CardAction {
-	if f.resolvedSource.Kind != sourceGPU {
-		return nil
-	}
-	return cardActionForUUID(config, f.resolvedSource.GPUUUID)
 }
 
 // nvmlChan maps channel c to its NVML fan index: the explicit channels:
@@ -2094,12 +2240,9 @@ func renderCurvePreview(config Config, hardwareUUIDs []string, hwmonDirs map[str
 	var b strings.Builder
 	for i := range config.Fans {
 		f := &config.Fans[i]
-		mode := f.Curve
-		if mode == "gcurve" {
-			mode = fmt.Sprintf("gcurve gamma=%g", f.Gamma)
-		}
 		// Identity marks only when the live identity data was readable; nil
 		// (missing /sys/class/hwmon, no NVML) skips the check, same as before.
+		// Marks are fan-level identity, shown per input block.
 		mark := ""
 		switch {
 		case f.GPU != nil && hardwareUUIDs != nil:
@@ -2108,20 +2251,31 @@ func renderCurvePreview(config Config, hardwareUUIDs []string, hwmonDirs map[str
 			_, found := hwmonDirs[*f.Hwmon]
 			mark = presenceMark(found, stdoutIsTTY(), "hwmon")
 		}
-		fmt.Fprintf(&b, "fans[%d] %s%s (curve: %s)\n", i, f.resolvedSource.describe(), mark, mode)
-		if f.Curve == "step" {
-			b.WriteString("  step mode: bands as configured; real switching varies within ±hysteresis\n")
-		}
-		if len(f.FanOffset) > 0 {
-			b.WriteString("  fan-offset: preview shows the unshifted curve\n")
-		}
-		for temp := 0; temp < 100; temp += 4 {
-			speed := previewSpeed(f.TemperatureRanges, f.Curve, f.Gamma, temp)
-			if speed < f.MinFanSpeed {
-				speed = f.MinFanSpeed
+		for j := range f.Inputs {
+			in := &f.Inputs[j]
+			mode := in.Curve
+			if mode == "gcurve" {
+				mode = fmt.Sprintf("gcurve gamma=%g", in.Gamma)
 			}
-			blocks := int(math.Round(float64(speed) * previewBarWidth / 100))
-			fmt.Fprintf(&b, "%3d°C %3d%% %s\n", temp, speed, strings.Repeat("█", blocks))
+			label := fmt.Sprintf("fans[%d]", i)
+			if len(f.Inputs) > 1 {
+				label += fmt.Sprintf(" inputs[%d]", j)
+			}
+			fmt.Fprintf(&b, "%s %s%s (curve: %s)\n", label, in.resolved.describe(), mark, mode)
+			if in.Curve == "step" {
+				b.WriteString("  step mode: bands as configured; real switching varies within ±hysteresis\n")
+			}
+			if j == 0 && len(f.FanOffset) > 0 {
+				b.WriteString("  fan-offset: preview shows the unshifted curve\n")
+			}
+			for temp := 0; temp < 100; temp += 4 {
+				speed := previewSpeed(in.TemperatureRanges, in.Curve, in.Gamma, temp)
+				if speed < f.MinFanSpeed {
+					speed = f.MinFanSpeed
+				}
+				blocks := int(math.Round(float64(speed) * previewBarWidth / 100))
+				fmt.Fprintf(&b, "%3d°C %3d%% %s\n", temp, speed, strings.Repeat("█", blocks))
+			}
 		}
 	}
 	return b.String()
@@ -2405,6 +2559,32 @@ sensor-samples: 1
 #     kill-processes: false
 #     # Power limit in watts; 0 leaves the card's limit untouched.
 #     limit-power: 0
+
+# --- optional multi-source mixing: one fan with several sources -------
+# A fans: entry may mix temperature sources with an inputs: list: each input
+# has its own source:, its own curve keys (curve:, gamma:
+# temperature-ranges:, or curve-ref:), and its own floor-temperature: and
+# min-hold-w:. Each input turns its source's temperature into a percentage
+# through its own curve, and the fan runs at the highest percentage any input
+# demands, meaning case fans can react to CPU or GPU, each source with its
+# own idea of what counts as hot.
+#
+# With inputs: present, the flat source/curve
+# keys (source:, curve-ref:, temperature-ranges:, curve:, gamma:,
+# floor-temperature:, min-hold-w:) are a validation error: they move onto the
+# inputs. Fan-level min-hold-s:, min-fan-speed:, fan-offset: and channels:
+# still apply to the whole fan.
+# fans:
+#   - hwmon: it8686        # which fan headers this entry drives
+#     channels: [1, 2]
+#     inputs:
+#       - source: k10temp:temp1_input   # the CPU's temperature, CPU curve
+#         curve: scurve
+#         temperature-ranges: [...]      # tuned for how CPUs climb
+#       - source: gpu:GPU-...            # the GPU's temperature, its curve
+#         curve: step
+#         temperature-ranges: [...]      # tuned for how GPUs cook
+# A gpu: entry's inputs may also mix in hwmon/path sources the same way.
 
 # Fans: one uniform item type. The gpu: entries drive all of one GPU's fans
 # and follow that card's temperature. An hwmon: item additionally requires
@@ -2739,8 +2919,10 @@ func run() int {
 		if f.MinHoldS > 0 {
 			dedupedLog.logf("INFO: fans[%d]: speed decreases are held for at least %d second(s) after each raise.", i, f.MinHoldS)
 		}
-		if f.MinHoldW > 0 {
-			dedupedLog.logf("INFO: fans[%d]: speed decreases also require source power to drop at least %d W from the last raise.", i, f.MinHoldW)
+		for j := range f.Inputs {
+			if f.Inputs[j].MinHoldW > 0 {
+				dedupedLog.logf("INFO: fans[%d] input source %q: speed decreases also require source power to drop at least %d W from the last raise.", i, f.Inputs[j].resolved.describe(), f.Inputs[j].MinHoldW)
+			}
 		}
 	}
 

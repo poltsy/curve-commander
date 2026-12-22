@@ -62,12 +62,12 @@ func TestWriteConfigTemplateRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rendered template failed to load: %v\n%s", err, text)
 	}
-	if config.TimeToUpdate != 1000 || config.SensorSamples != 1 || len(config.Fans) != 5 || len(config.Fans[0].TemperatureRanges) != 4 {
+	if config.TimeToUpdate != 1000 || config.SensorSamples != 1 || len(config.Fans) != 5 || len(config.Fans[0].Inputs[0].TemperatureRanges) != 4 {
 		t.Fatalf("unexpected template config: %+v", config)
 	}
 	// The commented-out hysteresis overrides must default to inheriting the
 	// plain hysteresis, not to nil-broken behavior.
-	if got := config.Fans[0].TemperatureRanges[0].hysteresisUp(); got != 3 {
+	if got := config.Fans[0].Inputs[0].TemperatureRanges[0].hysteresisUp(); got != 3 {
 		t.Fatalf("hysteresisUp() = %d, want 3", got)
 	}
 	// The hwmon entries carry their detected channels and addressable source.
@@ -479,8 +479,11 @@ fans:
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
 		for _, g := range config.Fans {
-			if len(g.TemperatureRanges) != 2 || g.TemperatureRanges[1].MaxTemperature != 100 {
-				t.Errorf("alias did not expand into temperature-ranges: %+v", g.TemperatureRanges)
+			if len(g.Inputs) != 1 {
+				t.Fatalf("fan has %d inputs, want 1", len(g.Inputs))
+			}
+			if ranges := g.Inputs[0].TemperatureRanges; len(ranges) != 2 || ranges[1].MaxTemperature != 100 {
+				t.Errorf("alias did not expand into temperature-ranges: %+v", ranges)
 			}
 		}
 	})
@@ -954,7 +957,7 @@ fans:
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
 
-	r0 := config.Fans[0].TemperatureRanges[0]
+	r0 := config.Fans[0].Inputs[0].TemperatureRanges[0]
 	if r0.HysteresisUp == nil || *r0.HysteresisUp != 2 {
 		t.Errorf("HysteresisUp = %v, want pointer to 2", r0.HysteresisUp)
 	}
@@ -970,7 +973,7 @@ fans:
 
 	// Range 1 sets only the symmetric field; both accessors must fall
 	// back to it (Hysteresis=4).
-	r1 := config.Fans[0].TemperatureRanges[1]
+	r1 := config.Fans[0].Inputs[0].TemperatureRanges[1]
 	if r1.HysteresisUp != nil || r1.HysteresisDown != nil {
 		t.Errorf("range 1 directional fields should be nil, got (%v, %v)", r1.HysteresisUp, r1.HysteresisDown)
 	}
@@ -1017,7 +1020,7 @@ fans:
 
 func TestSpeedHoldTracker_Disabled(t *testing.T) {
 	// min-hold-s = 0 (default): every proposal passes through, unchanged behavior.
-	tracker := newSpeedHoldTracker([]int{0}, nil, 1, []int{2})
+	tracker := newSpeedHoldTracker([]int{0}, 1, []int{2})
 	base := time.Now()
 
 	if got := tracker.resolve(0, 0, 30, 70, base); got != 70 {
@@ -1029,7 +1032,7 @@ func TestSpeedHoldTracker_Disabled(t *testing.T) {
 }
 
 func TestSpeedHoldTracker_DropSuppressedWithinWindow(t *testing.T) {
-	tracker := newSpeedHoldTracker([]int{60}, nil, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{60}, 1, []int{1})
 	base := time.Now()
 
 	if got := tracker.resolve(0, 0, 30, 70, base); got != 70 {
@@ -1048,7 +1051,7 @@ func TestSpeedHoldTracker_DropSuppressedWithinWindow(t *testing.T) {
 }
 
 func TestSpeedHoldTracker_RaiseResetsWindow(t *testing.T) {
-	tracker := newSpeedHoldTracker([]int{60}, nil, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{60}, 1, []int{1})
 	base := time.Now()
 
 	tracker.resolve(0, 0, 30, 70, base)                      // raise to 70 at t=0
@@ -1071,7 +1074,7 @@ func TestSpeedHoldTracker_OscillationHoldsHighSpeed(t *testing.T) {
 
 	// With a hold larger than the whole simulation, the fan stays pinned at
 	// the raised speed: no drop is ever allowed.
-	tracker := newSpeedHoldTracker([]int{3600}, nil, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{3600}, 1, []int{1})
 	speed := 30
 	base := time.Now()
 	for cycle := 0; cycle < 20; cycle++ {
@@ -1088,7 +1091,7 @@ func TestSpeedHoldTracker_OscillationHoldsHighSpeed(t *testing.T) {
 
 	// With a 60s hold and a 60s oscillation period, drops still happen but
 	// never closer together than the hold window: record drop times.
-	tracker2 := newSpeedHoldTracker([]int{60}, nil, 1, []int{1})
+	tracker2 := newSpeedHoldTracker([]int{60}, 1, []int{1})
 	speed = 30
 	var dropTimes []time.Time
 	for cycle := 0; cycle < 40; cycle++ {
@@ -1114,14 +1117,14 @@ func TestSpeedHoldTracker_OscillationHoldsHighSpeed(t *testing.T) {
 func TestSpeedHoldTracker_FirstDropAllowed(t *testing.T) {
 	// A fan that was never raised (zero-value timestamp) allows drops immediately,
 	// even with a hold configured. The initial state must not be pinned.
-	tracker := newSpeedHoldTracker([]int{3600}, nil, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{3600}, 1, []int{1})
 	if got := tracker.resolve(0, 0, 70, 40, time.Now()); got != 40 {
 		t.Errorf("first drop: got %d, want 40", got)
 	}
 }
 
 func TestSpeedHoldTracker_PerFanIndependent(t *testing.T) {
-	tracker := newSpeedHoldTracker([]int{60}, nil, 1, []int{2})
+	tracker := newSpeedHoldTracker([]int{60}, 1, []int{2})
 	base := time.Now()
 
 	tracker.resolve(0, 0, 30, 70, base) // raise fan 0 only
@@ -1145,63 +1148,45 @@ func TestSpeedHoldTracker_PerFanIndependent(t *testing.T) {
 	}
 }
 
-func TestSpeedHoldTracker_PowerGateBlocksStableLoad(t *testing.T) {
-	// min-hold-w: 20 W. A raise at t=0 stamps the power level; while power
-	// stays within 20 W of that level, drops are held even after min-hold-s
-	// has elapsed.
-	tracker := newSpeedHoldTracker([]int{60}, []int{20}, 1, []int{1})
-	base := time.Now()
+func TestFanInput_GateWPowerGateBlocksStableLoad(t *testing.T) {
+	// min-hold-w: 20 W. A raise stamps the source power level; while power
+	// stays within 20 W of that level, drops are held at the raised speed.
+	in := fanInput{MinHoldW: 20}
 
-	tracker.setPower(0, 150, true)
-	tracker.resolve(0, 0, 30, 70, base) // raise at t=0 stamps powerAtRaise=150
-
-	// Hold time elapsed but power unchanged: drop is held by the power gate.
-	if got := tracker.resolve(0, 0, 70, 40, base.Add(120*time.Second)); got != 70 {
+	if got := in.gateW(30, 70, 150); got != 70 {
+		t.Fatalf("raise: got %d, want 70", got) // raises pass and stamp powerAtRaise=150
+	}
+	// Power unchanged: the drop is held by the power gate.
+	if got := in.gateW(70, 40, 150); got != 70 {
 		t.Errorf("drop with stable power: got %d, want 70 (held by min-hold-w)", got)
 	}
 	// A drop smaller than the threshold is still held.
-	tracker.setPower(0, 135, true) // 15 W below the raise level, threshold is 20
-	if got := tracker.resolve(0, 0, 70, 40, base.Add(120*time.Second)); got != 70 {
+	if got := in.gateW(70, 40, 135); got != 70 { // 15 W below, threshold is 20
 		t.Errorf("drop with 15 W power drop: got %d, want 70 (held)", got)
 	}
 	// A drop of at least the threshold releases it.
-	tracker.setPower(0, 130, true) // exactly 20 W below
-	if got := tracker.resolve(0, 0, 70, 40, base.Add(120*time.Second)); got != 40 {
+	if got := in.gateW(70, 40, 130); got != 40 { // exactly 20 W below
 		t.Errorf("drop with 20 W power drop: got %d, want 40", got)
 	}
 }
 
-func TestSpeedHoldTracker_PowerGateUnknownPowerAllowsDrop(t *testing.T) {
-	// Power never becomes known (counter unsupported or unreadable): the gate
-	// must stay out of the way, leaving time-only behavior.
-	tracker := newSpeedHoldTracker([]int{0}, []int{20}, 1, []int{1})
-	base := time.Now()
+func TestFanInput_GateWUnknownPowerAllowsDrop(t *testing.T) {
+	// Power is never known (counter unsupported or unreadable, curPower < 0):
+	// the gate must stay out of the way.
+	in := fanInput{MinHoldW: 20}
 
-	tracker.setPower(0, 0, false)
-	tracker.resolve(0, 0, 30, 70, base) // raise with unknown power
-
-	if got := tracker.resolve(0, 0, 70, 40, base.Add(time.Second)); got != 40 {
+	in.gateW(30, 70, -1) // raise with unknown power
+	if got := in.gateW(70, 40, -1); got != 40 {
 		t.Errorf("drop with unknown power: got %d, want 40", got)
 	}
 }
 
-func TestSpeedHoldTracker_PowerGateRaiseBeforeFirstReading(t *testing.T) {
-	// A raise that happens before any power reading must not arm the gate with
-	// a bogus baseline (the "hold forever at idle" trap): powerAtRaise stays 0,
-	// so drops pass until a raise occurs with a known power level.
-	tracker := newSpeedHoldTracker([]int{0}, []int{20}, 1, []int{1})
-	base := time.Now()
-
-	tracker.resolve(0, 0, 30, 70, base) // raise before any power reading
-	tracker.setPower(0, 27, true)       // first reading arrives later
-
-	if got := tracker.resolve(0, 0, 70, 40, base.Add(time.Second)); got != 40 {
-		t.Errorf("drop after raise-without-power: got %d, want 40", got)
-	}
-	// A subsequent raise with known power arms the gate.
-	tracker.resolve(0, 0, 30, 70, base.Add(2*time.Second))
-	if got := tracker.resolve(0, 0, 70, 40, base.Add(3*time.Second)); got != 70 {
-		t.Errorf("drop with stable power after armed raise: got %d, want 70", got)
+func TestFanInput_GateWNoPriorRaiseDoesNotGate(t *testing.T) {
+	// No raise has ever occurred for this input: MinHoldW must not pin the
+	// fan at a stale speed by default.
+	in := fanInput{MinHoldW: 20}
+	if got := in.gateW(70, 40, 27); got != 40 {
+		t.Errorf("drop with no prior raise: got %d, want 40", got)
 	}
 }
 
@@ -1254,7 +1239,7 @@ func TestHysteresisHoldInteraction(t *testing.T) {
 	// Ranges (standardRanges): [0,40)->30, [40,60)->40, hysteresis 3 each.
 	// Hold window: 60s; cycle: 30s.
 	ranges := standardRanges()
-	tracker := newSpeedHoldTracker([]int{60}, nil, 1, []int{1})
+	tracker := newSpeedHoldTracker([]int{60}, 1, []int{1})
 	base := time.Now()
 
 	applied := 30 // initial fan speed
@@ -1314,8 +1299,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].MinHoldW != 20 {
-		t.Errorf("MinHoldW = %d, want 20", config.Fans[0].MinHoldW)
+	if config.Fans[0].Inputs[0].MinHoldW != 20 {
+		t.Errorf("MinHoldW = %d, want 20", config.Fans[0].Inputs[0].MinHoldW)
 	}
 }
 
@@ -1333,8 +1318,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].MinHoldW != 0 {
-		t.Errorf("MinHoldW = %d, want 0 (disabled by default)", config.Fans[0].MinHoldW)
+	if config.Fans[0].Inputs[0].MinHoldW != 0 {
+		t.Errorf("MinHoldW = %d, want 0 (disabled by default)", config.Fans[0].Inputs[0].MinHoldW)
 	}
 }
 
@@ -1355,8 +1340,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].MinHoldW != 10 {
-		t.Errorf("MinHoldW = %d, want 10 (sign ignored, magnitude used)", config.Fans[0].MinHoldW)
+	if config.Fans[0].Inputs[0].MinHoldW != 10 {
+		t.Errorf("MinHoldW = %d, want 10 (sign ignored, magnitude used)", config.Fans[0].Inputs[0].MinHoldW)
 	}
 }
 
@@ -1675,7 +1660,7 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	f := config.Fans[0]
+	f := config.Fans[0].Inputs[0]
 	// Step shows the plain configured bands: each row lands on its range's
 	// speed, whatever the hysteresis would do at runtime.
 	for _, tt := range []struct{ temp, want int }{
@@ -1699,7 +1684,7 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	f := config.Fans[0]
+	f := config.Fans[0].Inputs[0]
 	// Below floor-temperature the firmware owns the fans: no band to draw.
 	if got := previewSpeed(f.TemperatureRanges, f.Curve, f.Gamma, 25); got != 0 {
 		t.Errorf("previewSpeed below floor = %d, want 0", got)
@@ -1903,11 +1888,11 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
-		if config.Fans[0].FloorTemperature != 0 {
-			t.Errorf("FloorTemperature = %d, want 0", config.Fans[0].FloorTemperature)
+		if config.Fans[0].Inputs[0].FloorTemperature != 0 {
+			t.Errorf("FloorTemperature = %d, want 0", config.Fans[0].Inputs[0].FloorTemperature)
 		}
-		if config.Fans[0].TemperatureRanges[0].MinTemperature != 0 {
-			t.Errorf("range 0 MinTemperature = %d, want 0", config.Fans[0].TemperatureRanges[0].MinTemperature)
+		if config.Fans[0].Inputs[0].TemperatureRanges[0].MinTemperature != 0 {
+			t.Errorf("range 0 MinTemperature = %d, want 0", config.Fans[0].Inputs[0].TemperatureRanges[0].MinTemperature)
 		}
 	})
 
@@ -1916,14 +1901,14 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
-		if config.Fans[0].FloorTemperature != 30 {
-			t.Errorf("FloorTemperature = %d, want 30", config.Fans[0].FloorTemperature)
+		if config.Fans[0].Inputs[0].FloorTemperature != 30 {
+			t.Errorf("FloorTemperature = %d, want 30", config.Fans[0].Inputs[0].FloorTemperature)
 		}
-		if config.Fans[0].TemperatureRanges[0].MinTemperature != 30 {
-			t.Errorf("range 0 MinTemperature = %d, want 30", config.Fans[0].TemperatureRanges[0].MinTemperature)
+		if config.Fans[0].Inputs[0].TemperatureRanges[0].MinTemperature != 30 {
+			t.Errorf("range 0 MinTemperature = %d, want 30", config.Fans[0].Inputs[0].TemperatureRanges[0].MinTemperature)
 		}
-		if config.Fans[0].TemperatureRanges[1].MinTemperature != 40 {
-			t.Errorf("range 1 MinTemperature = %d, want 40", config.Fans[0].TemperatureRanges[1].MinTemperature)
+		if config.Fans[0].Inputs[0].TemperatureRanges[1].MinTemperature != 40 {
+			t.Errorf("range 1 MinTemperature = %d, want 40", config.Fans[0].Inputs[0].TemperatureRanges[1].MinTemperature)
 		}
 	})
 
@@ -1932,8 +1917,8 @@ func TestLoadConfiguration_FloorTemperature(t *testing.T) {
 		if err != nil {
 			t.Fatalf("loadConfiguration failed: %v", err)
 		}
-		if config.Fans[0].FloorTemperature != 0 {
-			t.Errorf("FloorTemperature = %d, want 0 (clamped from negative)", config.Fans[0].FloorTemperature)
+		if config.Fans[0].Inputs[0].FloorTemperature != 0 {
+			t.Errorf("FloorTemperature = %d, want 0 (clamped from negative)", config.Fans[0].Inputs[0].FloorTemperature)
 		}
 	})
 
@@ -2036,8 +2021,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].Curve != "scurve" {
-		t.Errorf("Curve = %q, want scurve", config.Fans[0].Curve)
+	if config.Fans[0].Inputs[0].Curve != "scurve" {
+		t.Errorf("Curve = %q, want scurve", config.Fans[0].Inputs[0].Curve)
 	}
 
 	// Omitted means step mode (the default).
@@ -2052,8 +2037,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].Curve != "step" {
-		t.Errorf("Curve = %q, want step when omitted", config.Fans[0].Curve)
+	if config.Fans[0].Inputs[0].Curve != "step" {
+		t.Errorf("Curve = %q, want step when omitted", config.Fans[0].Inputs[0].Curve)
 	}
 }
 
@@ -2070,8 +2055,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].Curve != "ramp" {
-		t.Errorf("Curve = %q, want ramp", config.Fans[0].Curve)
+	if config.Fans[0].Inputs[0].Curve != "ramp" {
+		t.Errorf("Curve = %q, want ramp", config.Fans[0].Inputs[0].Curve)
 	}
 }
 
@@ -2103,8 +2088,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].Gamma != 2 {
-		t.Errorf("Gamma = %v, want 2 by default", config.Fans[0].Gamma)
+	if config.Fans[0].Inputs[0].Gamma != 2 {
+		t.Errorf("Gamma = %v, want 2 by default", config.Fans[0].Inputs[0].Gamma)
 	}
 
 	// An explicit gamma is kept.
@@ -2121,8 +2106,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].Gamma != 0.5 {
-		t.Errorf("Gamma = %v, want 0.5", config.Fans[0].Gamma)
+	if config.Fans[0].Inputs[0].Gamma != 0.5 {
+		t.Errorf("Gamma = %v, want 0.5", config.Fans[0].Inputs[0].Gamma)
 	}
 
 	// NaN gamma is not a usable exponent; it gets the default of 2.
@@ -2139,8 +2124,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].Gamma != 2 {
-		t.Errorf("Gamma = %v, want 2 for NaN gamma", config.Fans[0].Gamma)
+	if config.Fans[0].Inputs[0].Gamma != 2 {
+		t.Errorf("Gamma = %v, want 2 for NaN gamma", config.Fans[0].Inputs[0].Gamma)
 	}
 }
 
@@ -2584,8 +2569,8 @@ fans:
 	if len(config.sourceList) != 2 {
 		t.Fatalf("sourceList has %d rows, want 2 (dummy + 1 deduped)", len(config.sourceList))
 	}
-	if config.Fans[0].sourceIdx != config.Fans[1].sourceIdx || config.Fans[0].sourceIdx != 1 {
-		t.Errorf("fan rows index sources %d and %d, want both 1", config.Fans[0].sourceIdx, config.Fans[1].sourceIdx)
+	if config.Fans[0].Inputs[0].sourceIdx != config.Fans[1].Inputs[0].sourceIdx || config.Fans[0].Inputs[0].sourceIdx != 1 {
+		t.Errorf("fan rows index sources %d and %d, want both 1", config.Fans[0].Inputs[0].sourceIdx, config.Fans[1].Inputs[0].sourceIdx)
 	}
 
 	// Two distinct sources get distinct rows.
@@ -2610,8 +2595,110 @@ fans:
 	if len(config.sourceList) != 3 {
 		t.Fatalf("sourceList has %d rows, want 3 (dummy + 2 distinct)", len(config.sourceList))
 	}
-	if config.Fans[0].sourceIdx == config.Fans[1].sourceIdx {
-		t.Errorf("distinct sources share row %d", config.Fans[0].sourceIdx)
+	if config.Fans[0].Inputs[0].sourceIdx == config.Fans[1].Inputs[0].sourceIdx {
+		t.Errorf("distinct sources share row %d", config.Fans[0].Inputs[0].sourceIdx)
+	}
+}
+
+func TestLoadConfiguration_InputsMix(t *testing.T) {
+	// The mixing form: one fan, two sources, each input resolved to its own
+	// source row; inputs sharing a source dedupe as ever.
+	configPath := createTempConfig(t, `update-ms: 5
+fans:
+  - hwmon: it8686_80060607
+    channels: [1]
+    inputs:
+      - source: sensor-a:temp1_input
+        temperature-ranges:
+          - max: 100
+            fan: 50
+      - source: sensor-b:temp1_input
+        temperature-ranges:
+          - max: 100
+            fan: 60
+      - source: sensor-b:temp1_input
+        temperature-ranges:
+          - max: 100
+            fan: 60`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	in := config.Fans[0].Inputs
+	if len(in) != 3 {
+		t.Fatalf("fan has %d inputs, want 3", len(in))
+	}
+	if in[0].sourceIdx == in[1].sourceIdx {
+		t.Errorf("distinct input sources share row %d", in[0].sourceIdx)
+	}
+	if in[1].sourceIdx != in[2].sourceIdx {
+		t.Errorf("identical input sources index rows %d and %d, want equal (dedupe)", in[1].sourceIdx, in[2].sourceIdx)
+	}
+	if len(config.sourceList) != 3 {
+		t.Errorf("sourceList has %d rows, want 3 (dummy + 2 deduped)", len(config.sourceList))
+	}
+}
+
+func TestLoadConfiguration_InputsMixRejectsFlatKeys(t *testing.T) {
+	// With inputs: the flat source/curve sugar is a validation error, not
+	// silently ignored.
+	for key, val := range map[string]string{
+		"source":             "sensor-a:temp1_input",
+		"curve-ref":          "nope",
+		"temperature-ranges": "[{max: 100, fan: 50}]",
+		"curve":              "step",
+		"gamma":              "2",
+		"floor-temperature":  "10",
+		"min-hold-w":         "20",
+	} {
+		configPath := createTempConfig(t, fmt.Sprintf(`update-ms: 5
+fans:
+  - hwmon: it8686_80060607
+    channels: [1]
+    %s: %s
+    inputs:
+      - source: sensor-a:temp1_input
+        temperature-ranges:
+          - max: 100
+            fan: 50
+`, key, val))
+		if _, err := loadConfiguration(configPath); err == nil {
+			t.Errorf("fan with inputs: and flat %q: should be rejected", key)
+		} else if !strings.Contains(err.Error(), key) {
+			t.Errorf("fan with inputs: and flat %q: error should name the key: %v", key, err)
+		}
+	}
+}
+
+func TestLoadConfiguration_InputsMinHoldWNeedsPowerfulSource(t *testing.T) {
+	// min-hold-w is per input: an input whose source supplies no power is a
+	// config mistake even when a sibling input could supply one.
+	configPath := createTempConfig(t, `update-ms: 5
+sources:
+  cpu:
+    hwmon: k10temp
+    file: temp1_input
+    power: /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj
+fans:
+  - hwmon: it8686_80060607
+    channels: [1]
+    inputs:
+      - source: cpu
+        min-hold-w: 20
+        temperature-ranges:
+          - max: 100
+            fan: 50
+      - source: sensor-a:temp1_input
+        min-hold-w: 20
+        temperature-ranges:
+          - max: 100
+            fan: 50`)
+	_, err := loadConfiguration(configPath)
+	if err == nil || !strings.Contains(err.Error(), "min-hold-w") {
+		t.Fatalf("loadConfiguration err = %v, want rejection naming min-hold-w", err)
+	}
+	if !strings.Contains(err.Error(), "inputs[1]") {
+		t.Errorf("error should point at the offending input: %v", err)
 	}
 }
 
@@ -2734,8 +2821,8 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	if config.Fans[0].Curve != "gcurve" || config.Fans[0].Gamma != 1.5 || len(config.Fans[0].TemperatureRanges) != 1 {
-		t.Errorf("curve-ref did not resolve into the fan: curve=%q gamma=%v ranges=%v", config.Fans[0].Curve, config.Fans[0].Gamma, config.Fans[0].TemperatureRanges)
+	if config.Fans[0].Inputs[0].Curve != "gcurve" || config.Fans[0].Inputs[0].Gamma != 1.5 || len(config.Fans[0].Inputs[0].TemperatureRanges) != 1 {
+		t.Errorf("curve-ref did not resolve into the fan: curve=%q gamma=%v ranges=%v", config.Fans[0].Inputs[0].Curve, config.Fans[0].Inputs[0].Gamma, config.Fans[0].Inputs[0].TemperatureRanges)
 	}
 
 	// An unknown curve-ref names the problem in the error.
@@ -2955,6 +3042,79 @@ func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
 	}
 	if got != 178 {
 		t.Errorf("pwm1 = %d, want 178 (70%%): an hwmon source must never trigger critical-temp", got)
+	}
+}
+
+func TestProcessDevices_InputsMixRunsMaxOfInputs(t *testing.T) {
+	// One fan, two hwmon temperature sources, each input with its own curve:
+	// the fan channel runs the higher percentage of the two, and follows it as
+	// the hotter source changes.
+	fakeClass := t.TempDir()
+	mk := func(dirname, name string, temp int) {
+		devDir := filepath.Join(fakeClass, dirname)
+		if err := os.Mkdir(devDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for file, content := range map[string]string{"name": name, "temp1_input": fmt.Sprintf("%d000", temp)} {
+			if err := os.WriteFile(filepath.Join(devDir, file), []byte(content+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	mk("hwmon0", "it8686_80060607", 0) // fan identity's own device; no temp needed
+	mk("hwmon1", "sensor-a", 30)
+	mk("hwmon2", "sensor-b", 90)
+
+	configPath := createTempConfig(t, `update-ms: 5
+sensor-samples: 1
+fans:
+  - hwmon: it8686_80060607
+    channels: [1]
+    inputs:
+      - source: sensor-a:temp1_input
+        temperature-ranges:
+          - max: 40
+            fan: 20
+          - max: 100
+            fan: 80
+      - source: sensor-b:temp1_input
+        temperature-ranges:
+          - max: 40
+            fan: 30
+          - max: 100
+            fan: 60`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hwmonDirs, err := resolveHwmonDirs(fakeClass)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveFanRows(&config, nil, hwmonDirs, nil)
+	if config.Fans[0].disabled {
+		t.Fatal("the mixed fan should be enabled against the fake tree")
+	}
+	state := newDaemonState(config, nil, nil)
+	wireSourceRuntimes(config, state, nil, hwmonDirs)
+
+	// 30°C maps to 20%, 90°C to 60%: max is 60% = 153 on the 0-255 contract.
+	captureLogOutput(t, func() { processDevices(config, state, false) })
+	if got, err := readIntFile(filepath.Join(fakeClass, "hwmon0", "pwm1")); err != nil {
+		t.Fatalf("reading pwm1: %v", err)
+	} else if got != 153 {
+		t.Errorf("pwm1 = %d, want 153 (60%%, the hotter input)", got)
+	}
+
+	// sensor-a climbs to 55°C: its top band demands 80%, which now wins.
+	if err := os.WriteFile(filepath.Join(fakeClass, "hwmon1", "temp1_input"), []byte("55000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	captureLogOutput(t, func() { processDevices(config, state, false) })
+	if got, err := readIntFile(filepath.Join(fakeClass, "hwmon0", "pwm1")); err != nil {
+		t.Fatalf("reading pwm1: %v", err)
+	} else if got != 204 {
+		t.Errorf("pwm1 = %d, want 204 (80%%, the hotter input)", got)
 	}
 }
 

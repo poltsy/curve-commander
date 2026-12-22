@@ -88,4 +88,30 @@ fans:
       - max: 95
         fan: 60
 
+# Mixing several temperature sources into one fan: an entry can carry an
+# inputs: list instead of flat curve keys. Each input brings its own source:
+# and its own curve keys; the fan runs at the highest percentage any input
+# demands. With inputs:, the flat source/curve keys on the entry itself are a
+# validation error. Case fans reacting to whichever of CPU or GPU is hotter,
+# each source with its own idea of hot:
+# fans:
+#   - hwmon: it8686_80060607
+#     channels: [1, 2]
+#     inputs:
+#       - source: cpu                # the CPU's temperature, tuned for CPUs
+#         curve: gcurve
+#         gamma: 1.7
+#         temperature-ranges:
+#           - max: 70
+#             fan: 30
+#           - max: 100
+#             fan: 100
+#       - source: gpu:GPU-REPLACE-ME01...  # the GPU's temperature, tuned for GPUs
+#         curve: step
+#         temperature-ranges:
+#           - max: 60
+#             fan: 30
+#           - max: 85
+#             fan: 100
+
 # Feed the config file into --read-config to validate and preview the curve
