@@ -123,6 +123,9 @@ func TestFindHwmonPWMDevices_FakeTree(t *testing.T) {
 	if dev.TempFile != "temp1_input" {
 		t.Errorf("TempFile = %q, want the lowest-numbered tempN_input", dev.TempFile)
 	}
+	if !reflect.DeepEqual(dev.Fans, []int{1}) {
+		t.Errorf("Fans = %v, want sorted [1] from fan1_input", dev.Fans)
+	}
 
 	// A missing class path yields no devices, not a panic.
 	if got := findHwmonPWMDevices(filepath.Join(dir, "does-not-exist")); len(got) != 0 {
@@ -156,6 +159,7 @@ func TestResolveCommand(t *testing.T) {
 		{"empty args runs the daemon", []string{}, "daemon"},
 		{"--list-gpus", []string{"--list-gpus"}, "list-gpus"},
 		{"--list-hwmon", []string{"--list-hwmon"}, "list-hwmon"},
+		{"--test-mode", []string{"--test-mode"}, "test-mode"},
 		{"-w", []string{"-w"}, "write-config"},
 		{"--write-config", []string{"--write-config"}, "write-config"},
 		{"-h", []string{"-h"}, "help"},
@@ -2939,9 +2943,10 @@ func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 		pwmManualSet:  make([]bool, 1),
 	}
 
-	// Config-space percentages map onto the driver's 0-255 contract:
-	// 0% -> 0, 50% -> 127, 100% -> 255 (integer division).
-	for _, tt := range []struct{ pct, want int }{{0, 0}, {50, 127}, {100, 255}} {
+	// Config-space percentages map onto the driver's 0-255 contract,
+	// rounded to nearest: 0% -> 0, 30% -> 77 (76.5), 50% -> 128 (127.5),
+	// 100% -> 255.
+	for _, tt := range []struct{ pct, want int }{{0, 0}, {30, 77}, {50, 128}, {100, 255}} {
 		if err := f.writeSysfsChannel(0, tt.pct); err != nil {
 			t.Fatalf("writeSysfsChannel(%d): %v", tt.pct, err)
 		}
@@ -3034,14 +3039,14 @@ func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
 		processDevices(config, state, false)
 	})
 
-	// 95°C lands in the last (unbounded) range at 70%: 70*255/100 = 178 on the
-	// driver's 0-255 contract. Emergency would be 255.
+	// 95°C lands in the last (unbounded) range at 70%: (70*255+50)/100 = 179
+	// on the driver's 0-255 contract (rounded to nearest). Emergency = 255.
 	got, err := readIntFile(filepath.Join(devDir, "pwm1"))
 	if err != nil {
 		t.Fatalf("reading pwm1: %v", err)
 	}
-	if got != 178 {
-		t.Errorf("pwm1 = %d, want 178 (70%%): an hwmon source must never trigger critical-temp", got)
+	if got != 179 {
+		t.Errorf("pwm1 = %d, want 179 (70%%, rounded): an hwmon source must never trigger critical-temp", got)
 	}
 }
 

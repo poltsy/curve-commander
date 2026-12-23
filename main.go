@@ -2118,7 +2118,9 @@ func (f *FanConfig) writeSysfsChannel(channel, speedPct int) error {
 		}
 		f.pwmManualSet[channel] = true
 	}
-	return os.WriteFile(pwmPath, []byte(fmt.Sprintf("%d\n", speedPct*255/100)), 0o644)
+	// Round, don't truncate: truncation loses up to a whole % on readback
+	// (floor(floor(2.55p)/2.55) < p for most p) and under-speeds the fan.
+	return os.WriteFile(pwmPath, []byte(fmt.Sprintf("%d\n", (speedPct*255+50)/100)), 0o644)
 }
 
 // releaseToDriver leaves every channel of this fan item to driver/firmware
@@ -2144,24 +2146,33 @@ func (f *FanConfig) releaseToDriver() {
 	}
 }
 
-// restoreSysfsEnable puts each pwm channel's enable file back to the value it
+// restoreSysfsEnable puts every pwm channel's enable file back to the value it
+// had at startup, undoing the manual-mode flip writeSysfsChannel made.
+func (f *FanConfig) restoreSysfsEnable() {
+	for c := range f.pwmEnableMemo {
+		if err := f.releaseSysfsChannel(c); err != nil {
+			dedupedLog.logf("ERROR: unable to restore pwm%d_enable: %v", f.pwmFileN(c), err)
+		}
+	}
+}
+
+// releaseSysfsChannel puts one pwm channel's enable file back to the value it
 // had at startup, undoing the manual-mode flip writeSysfsChannel made. An
 // unknown or already-manual startup value means there is nothing to restore.
-func (f *FanConfig) restoreSysfsEnable() {
-	for c, memo := range f.pwmEnableMemo {
-		if memo < 0 || memo == 1 || !f.pwmManualSet[c] {
-			continue
-		}
-		enablePath := filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d_enable", f.pwmFileN(c)))
-		if err := os.WriteFile(enablePath, []byte(fmt.Sprintf("%d\n", memo)), 0o644); err != nil {
-			dedupedLog.logf("ERROR: unable to restore pwm%d_enable to %d: %v", f.pwmFileN(c), memo, err)
-			continue
-		}
-		// The channel is back in firmware mode: clear the manual flag so the
-		// next writeSysfsChannel re-flips enable to 1 when manual control
-		// resumes (a pwm write in firmware mode fails with -EBUSY).
-		f.pwmManualSet[c] = false
+func (f *FanConfig) releaseSysfsChannel(channel int) error {
+	memo := f.pwmEnableMemo[channel]
+	if memo < 0 || memo == 1 || !f.pwmManualSet[channel] {
+		return nil
 	}
+	enablePath := filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d_enable", f.pwmFileN(channel)))
+	if err := os.WriteFile(enablePath, []byte(fmt.Sprintf("%d\n", memo)), 0o644); err != nil {
+		return err
+	}
+	// The channel is back in firmware mode: clear the manual flag so the
+	// next writeSysfsChannel re-flips enable to 1 when manual control
+	// resumes (a pwm write in firmware mode fails with -EBUSY).
+	f.pwmManualSet[channel] = false
+	return nil
 }
 
 func runMonitoringLoop(config Config, s *daemonState, stopChan <-chan struct{}) {
@@ -2302,6 +2313,7 @@ type pwmFanDevice struct {
 	Name     string // hwmon device name (from the device's name file); "" when nameless
 	Channels []int  // sorted 1-based pwmN file numbers (channel N drives pwmN, matching sysfs)
 	Temps    []int  // sorted tempN numbers of the device's tempN_input files
+	Fans     []int  // sorted fanN numbers of the device's fanN_input tachometer files
 	TempFile string // lowest-numbered tempN_input file name, "" if none
 }
 
@@ -2376,12 +2388,21 @@ func scanHwmonPWMDevice(dir string) (pwmFanDevice, bool) {
 				}
 			}
 		}
+		// fanN_input tachometer files.
+		if rest, ok := strings.CutPrefix(fname, "fan"); ok {
+			if base, suffix, ok := strings.Cut(rest, "_"); ok && suffix == "input" {
+				if n, err := strconv.Atoi(base); err == nil {
+					dev.Fans = append(dev.Fans, n)
+				}
+			}
+		}
 	}
-	if len(dev.Channels) == 0 && len(dev.Temps) == 0 {
+	if len(dev.Channels) == 0 && len(dev.Temps) == 0 && len(dev.Fans) == 0 {
 		return pwmFanDevice{}, false
 	}
 	slices.Sort(dev.Channels)
 	slices.Sort(dev.Temps)
+	slices.Sort(dev.Fans)
 	if len(dev.Temps) > 0 {
 		dev.TempFile = fmt.Sprintf("temp%d_input", dev.Temps[0])
 	}
@@ -2417,6 +2438,13 @@ func listHwmon() int {
 				temps[i] = fmt.Sprintf("temp%d_input", n)
 			}
 			fmt.Printf("  temperatures: %s\n", strings.Join(temps, ", "))
+		}
+		if len(dev.Fans) > 0 {
+			fans := make([]string, len(dev.Fans))
+			for i, n := range dev.Fans {
+				fans[i] = fmt.Sprintf("fan%d_input", n)
+			}
+			fmt.Printf("  tachometers: %s\n", strings.Join(fans, ", "))
 		}
 	}
 	return 0
@@ -2464,9 +2492,12 @@ func readConfigPreview() int {
 	return 0
 }
 
-const usageText = `usage: curve-commander [--list-gpus | --list-hwmon | --write-config | --read-config]
+const usageText = `usage: curve-commander [--list-gpus | --list-hwmon | --write-config | --read-config | --test-mode]
 
   (no flags)         run the daemon; reads config.yaml from the working directory
+  --test-mode        interactive TUI to audition fan sound: every controllable
+                     fan channel (GPU + hwmon pwm) as a row; type a speed %, or
+                     step with +/-, and listen. Stop the daemon service first.
   --list-gpus        print each GPU's device index, name, UUID, fan count,
                      temperature, energy counter and supported power-limit
                      range, then exit.
@@ -2495,6 +2526,8 @@ func resolveCommand(args []string) string {
 		return "write-config"
 	case "--read-config":
 		return "read-config"
+	case "--test-mode":
+		return "test-mode"
 	case "-h", "--help":
 		return "help"
 	default:
@@ -2818,6 +2851,8 @@ func run() int {
 		return writeConfigTemplate()
 	case "read-config":
 		return readConfigPreview()
+	case "test-mode":
+		return runTestMode()
 	case "help":
 		fmt.Println(usageText)
 		return 0

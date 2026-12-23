@@ -11,6 +11,7 @@ A lightweight Linux utility for monitoring hardware temperatures and controlling
   - [Inside temperature range object](#inside-temperature-range-object)
   - [Listing GPUs (`--list-gpus`)](#listing-gpus---list-gpus)
   - [Listing hwmon devices (`--list-hwmon`)](#listing-hwmon-devices---list-hwmon)
+  - [Auditioning fan sound (`--test-mode`)](#auditioning-fan-sound---test-mode)
   - [Passively cooled / fanless GPUs](#passively-cooled--fanless-gpus)
 
 ## Requirements
@@ -217,6 +218,16 @@ curve-commander --list-hwmon
 ```
 
 Prints every device under `/sys/class/hwmon` that exposes pwm channels or `tempN_input` file. Devices without a name file are listed as `<unnamed>`: they can only be addressed by absolute path.
+
+### Auditioning fan sound (`--test-mode`)
+
+```
+curve-commander --test-mode
+```
+
+Opens an interactive TUI listing every controllable gpu and hwmon fan channel the system exposes, with their current speed% and rpm readings. Select a row with up/down, type a speed % and press Enter to put it in manual control, or step it by 1% with `+`/`-`. `a` returns the selected row to automatic control; `q` (or Ctrl-C) quits and returns every touched channel to its startup control mode. When there are more rows than fit on screen, the list scrolls to keep the selected row visible (the footer shows the visible range). Device header rows are selectable too: typing a speed, stepping with `+`/`-`, or pressing `a` on a header acts on every channel of that device at once.
+
+**Note:** NVML reports GPU fan speed as a percentage, not RPM, so GPU rows have no readout.
 
 ### Validating and previewing a config (`--read-config`)
 
