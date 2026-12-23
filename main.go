@@ -373,13 +373,11 @@ func readIntFile(path string) (int, error) {
 	return value, nil
 }
 
-// resolveHwmonDirs maps hwmon device names to their sysfs directories by
-// reading /sys/class/hwmon/hwmon*/name. Duplicate names are common (one name
-// per chip instance); the bare name resolves to the first directory and the
-// duplicate is warned about. Each named device whose sysfs dir has a device
-// symlink also gets a "name@device" key, discriminating same-name instances
-// by bus address. classPath is a parameter so tests can point at a fake tree.
-func resolveHwmonDirs(classPath string) (map[string]string, error) {
+// resolveHwmonDirs maps hwmon device names to their sysfs location by /sys/class/hwmon/hwmon*/name
+// Duplicate name resolves to the first directory, and is warned about only when the config references
+// that name. Each named device whose sysfs dir has a device symlink also gets a "name@device" key,
+// identifying same-name instances by bus address. classPath is a parameter so tests can point at a fake tree.
+func resolveHwmonDirs(classPath string, used map[string]bool) (map[string]string, error) {
 	paths, err := filepath.Glob(filepath.Join(classPath, "hwmon*", "name"))
 	if err != nil {
 		return nil, err
@@ -401,12 +399,32 @@ func resolveHwmonDirs(classPath string) (map[string]string, error) {
 			}
 		}
 		if _, dup := dirs[name]; dup {
-			dedupedLog.logf("WARN: duplicate hwmon name %q (%s and earlier); the bare name picks the first match; use <name>@<device> to pick one.", name, path)
+			if used[name] {
+				dedupedLog.logf("WARN: duplicate hwmon name %q (%s); use <name>@<device>.", name, path)
+			}
 			continue
 		}
 		dirs[name] = filepath.Dir(path)
 	}
 	return dirs, nil
+}
+
+// hwmonNamesInConfig returns the set of hwmon keys the config references (fan
+// targets and hwmon source addresses), so sysfs scanning only warns about
+// duplicates that can actually affect the config.
+func hwmonNamesInConfig(config Config) map[string]bool {
+	used := make(map[string]bool)
+	for _, f := range config.Fans {
+		if f.Hwmon != nil {
+			used[*f.Hwmon] = true
+		}
+	}
+	for _, spec := range config.sourceList {
+		if spec.Kind == sourceHwmon && spec.Hwmon != "" {
+			used[spec.Hwmon] = true
+		}
+	}
+	return used
 }
 
 // sampleReadings reads temperatures samples times, spaced evenly across the
@@ -2273,19 +2291,35 @@ func renderCurvePreview(config Config, hardwareUUIDs []string, hwmonDirs map[str
 	var b strings.Builder
 	for i := range config.Fans {
 		f := &config.Fans[i]
-		// Identity marks only when the live identity data was readable; nil
-		// (missing /sys/class/hwmon, no NVML) skips the check, same as before.
-		// Marks are fan-level identity, shown per input block.
-		mark := ""
+		// two distinct facts when needed: idMark, next to the fans[i] tag, says whether the
+		// device this entry drives exists; srcMark, next to an input's source address, says
+		// whether that source resolves. gpus running their own fans from their own
+		// temperature is marked once.
+		idMark := ""
 		switch {
 		case f.GPU != nil && hardwareUUIDs != nil:
-			mark = presenceMark(slices.Contains(hardwareUUIDs, *f.GPU), stdoutIsTTY(), "uuid")
+			idMark = presenceMark(slices.Contains(hardwareUUIDs, *f.GPU), stdoutIsTTY(), "fan")
 		case f.Hwmon != nil && hwmonDirs != nil:
 			_, found := hwmonDirs[*f.Hwmon]
-			mark = presenceMark(found, stdoutIsTTY(), "hwmon")
+			idMark = presenceMark(found, stdoutIsTTY(), "fan")
 		}
 		for j := range f.Inputs {
 			in := &f.Inputs[j]
+			srcMark := ""
+			switch in.resolved.Kind {
+			case sourceGPU:
+				if hardwareUUIDs != nil && (f.GPU == nil || *f.GPU != in.resolved.GPUUUID) {
+					srcMark = presenceMark(slices.Contains(hardwareUUIDs, in.resolved.GPUUUID), stdoutIsTTY(), "uuid")
+				}
+			case sourceHwmon:
+				if hwmonDirs != nil && (f.Hwmon == nil || *f.Hwmon != in.resolved.Hwmon) {
+					_, found := hwmonDirs[in.resolved.Hwmon]
+					srcMark = presenceMark(found, stdoutIsTTY(), in.resolved.Hwmon)
+				}
+			case sourcePath:
+				_, err := os.Stat(in.resolved.Path)
+				srcMark = presenceMark(err == nil, stdoutIsTTY(), "file")
+			}
 			mode := in.Curve
 			if mode == "gcurve" {
 				mode = fmt.Sprintf("gcurve gamma=%g", in.Gamma)
@@ -2294,7 +2328,7 @@ func renderCurvePreview(config Config, hardwareUUIDs []string, hwmonDirs map[str
 			if len(f.Inputs) > 1 {
 				label += fmt.Sprintf(" inputs[%d]", j)
 			}
-			fmt.Fprintf(&b, "%s %s%s (curve: %s)\n", label, in.resolved.describe(), mark, mode)
+			fmt.Fprintf(&b, "%s%s %s%s (curve: %s)\n", label, idMark, in.resolved.describe(), srcMark, mode)
 			if in.Curve == "step" {
 				b.WriteString("  step mode: bands as configured; real switching varies within ±hysteresis\n")
 			}
@@ -2317,11 +2351,11 @@ func renderCurvePreview(config Config, hardwareUUIDs []string, hwmonDirs map[str
 // readHwmonDirs returns the hwmon name→dir map for the preview's identity
 // checks, or nil when /sys/class/hwmon is not present: the hwmon check is then
 // skipped (warned about elsewhere) rather than failing the whole preview.
-func readHwmonDirs() map[string]string {
+func readHwmonDirs(config Config) map[string]string {
 	if _, err := os.Stat("/sys/class/hwmon"); err != nil {
 		return nil
 	}
-	dirs, err := resolveHwmonDirs("/sys/class/hwmon")
+	dirs, err := resolveHwmonDirs("/sys/class/hwmon", hwmonNamesInConfig(config))
 	if err != nil {
 		return nil
 	}
@@ -2517,7 +2551,7 @@ func readConfigPreview() int {
 		log.Printf("FATAL: %v", err)
 		return 1
 	}
-	os.Stdout.WriteString(renderCurvePreview(config, readHardwareUUIDs(), readHwmonDirs()))
+	os.Stdout.WriteString(renderCurvePreview(config, readHardwareUUIDs(), readHwmonDirs(config)))
 	return 0
 }
 
@@ -2942,7 +2976,7 @@ func run() int {
 	}
 	var hwmonDirs map[string]string
 	if needHwmon {
-		hwmonDirs, err = resolveHwmonDirs("/sys/class/hwmon")
+		hwmonDirs, err = resolveHwmonDirs("/sys/class/hwmon", hwmonNamesInConfig(config))
 		if err != nil {
 			log.Printf("FATAL: %v", err)
 			return 1

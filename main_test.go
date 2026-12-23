@@ -1761,15 +1761,109 @@ fans:
 		t.Errorf("preview without hardware UUIDs should carry no marks:\n%s", out)
 	}
 
-	// With hardware UUIDs: "✓ uuid present" next to the match, "✗ UUID not
-	// found" next to the miss. Tests run with stdout redirected, so marks are
-	// uncolored.
+	// With hardware UUIDs: the entry-identity mark ("✓ fan present" after the
+	// fans[i] tag) is found for the match, missing for the miss. A gpu entry's
+	// default self-source is the identity itself, so it is not marked twice.
+	// Tests run with stdout redirected, so marks are uncolored.
 	out := renderCurvePreview(config, []string{"GPU-here", "GPU-other"}, nil)
-	if !strings.Contains(out, "GPU-here ✓ uuid present") {
-		t.Errorf("missing UUID-present mark next to matched UUID:\n%s", out)
+	if !strings.Contains(out, "✓ fan present gpu:GPU-here") {
+		t.Errorf("missing identity-present mark on the matched entry:\n%s", out)
 	}
-	if !strings.Contains(out, "GPU-not-here ✗ uuid not found") {
-		t.Errorf("missing UUID-not-found mark next to unmatched UUID:\n%s", out)
+	if !strings.Contains(out, "✗ fan not found gpu:GPU-not-here") {
+		t.Errorf("missing identity-not-found mark on the unmatched entry:\n%s", out)
+	}
+}
+
+// An hwmon-driven fan tracking a gpu: source must show two separate facts:
+// the entry identity ("fan") and the source itself ("uuid"), while the old
+// single-mark layout printed "hwmon present" next to the gpu uuid, reading
+// as if the uuid had been checked.
+func TestRenderCurvePreview_SplitIdentityAndSourceMarks(t *testing.T) {
+	configPath := createTempConfig(t, `update-ms: 5
+fans:
+  - hwmon: fakechip
+    channels: [1]
+    source: gpu:GPU-here
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	hwmonDirs := map[string]string{"fakechip": "/sys/class/hwmon/hwmon99"}
+
+	// Source resolves: identity ✓ (fakechip in hwmonDirs), source ✓ (uuid present)
+	// as two marks, not one confusing juxtaposition.
+	out := renderCurvePreview(config, []string{"GPU-here"}, hwmonDirs)
+	if !strings.Contains(out, "fans[0] ✓ fan present gpu:GPU-here ✓ uuid present") {
+		t.Errorf("expected split identity/source marks:\n%s", out)
+	}
+
+	// Source does not resolve: the gpu uuid gets its own ✗, independent of
+	// the (healthy) entry identity.
+	out = renderCurvePreview(config, []string{"GPU-other"}, hwmonDirs)
+	if !strings.Contains(out, "fans[0] ✓ fan present gpu:GPU-here ✗ uuid not found") {
+		t.Errorf("expected source ✗ independent of identity:\n%s", out)
+	}
+}
+
+// The mirror of the above: an NVML-identified fan entry reading an hwmon
+// source shows its entry identity ("fan") plus the source's (chip name).
+func TestRenderCurvePreview_GpuFanHwmonSourceMarks(t *testing.T) {
+	configPath := createTempConfig(t, `update-ms: 5
+fans:
+  - gpu: GPU-here
+    channels: [1]
+    source: fakechip:temp1_input
+    temperature-ranges:
+      - max: 100
+        fan: 50`)
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	hwmonDirs := map[string]string{"fakechip": "/sys/class/hwmon/hwmon99"}
+
+	out := renderCurvePreview(config, []string{"GPU-here"}, hwmonDirs)
+	if !strings.Contains(out, "fans[0] ✓ fan present fakechip:temp1_input ✓ fakechip present") {
+		t.Errorf("expected split identity/source marks:\n%s", out)
+	}
+}
+
+// An absolute-path source gets a presence mark so a typo'd path is visible:
+// the file check is the only identity data it has, so it always marks.
+func TestRenderCurvePreview_PathSourceMark(t *testing.T) {
+	exists := filepath.Join(t.TempDir(), "temp1_input")
+	if err := os.WriteFile(exists, []byte("50000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	configPath := createTempConfig(t, fmt.Sprintf(`update-ms: 5
+fans:
+  - channels: [1]
+    hwmon: fakechip
+    inputs:
+      - source: %s
+        curve: step
+        temperature-ranges:
+          - max: 100
+            fan: 50
+      - source: /no/such/temp1_input
+        curve: step
+        temperature-ranges:
+          - max: 100
+            fan: 50`, exists))
+	config, err := loadConfiguration(configPath)
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+
+	out := renderCurvePreview(config, nil, nil)
+	if !strings.Contains(out, exists+" ✓ file present") {
+		t.Errorf("expected ✓ for the existing path:\n%s", out)
+	}
+	if !strings.Contains(out, "/no/such/temp1_input ✗ file not found") {
+		t.Errorf("expected ✗ for the typo'd path:\n%s", out)
 	}
 }
 
@@ -3051,7 +3145,7 @@ func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hwmonDirs, err := resolveHwmonDirs(fakeClass)
+	hwmonDirs, err := resolveHwmonDirs(fakeClass, hwmonNamesInConfig(config))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3119,7 +3213,7 @@ fans:
 	if err != nil {
 		t.Fatal(err)
 	}
-	hwmonDirs, err := resolveHwmonDirs(fakeClass)
+	hwmonDirs, err := resolveHwmonDirs(fakeClass, hwmonNamesInConfig(config))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3163,6 +3257,39 @@ func TestLoadConfiguration_HwmonChannelsAreOneBased(t *testing.T) {
 	}
 }
 
+// Duplicate hwmon names are warned about only when the config references the
+// name; unused system duplicates are noise.
+func TestResolveHwmonDirs_DupWarnOnlyForUsedName(t *testing.T) {
+	dir := t.TempDir()
+	for _, hw := range []string{"hwmon0", "hwmon1"} {
+		sub := filepath.Join(dir, hw)
+		if err := os.Mkdir(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(sub, "name"), []byte("dup\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var buf strings.Builder
+	old := log.Writer()
+	log.SetOutput(&buf)
+	defer log.SetOutput(old)
+
+	if _, err := resolveHwmonDirs(dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), "duplicate") {
+		t.Fatalf("unused duplicate warned about:\n%s", buf.String())
+	}
+	buf.Reset()
+	if _, err := resolveHwmonDirs(dir, map[string]bool{"dup": true}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "duplicate") {
+		t.Fatalf("used duplicate not warned about:\n%s", buf.String())
+	}
+}
+
 func TestResolveHwmonDirs_FakeTree(t *testing.T) {
 	dir := t.TempDir()
 	mk := func(dirname, content string) {
@@ -3188,7 +3315,7 @@ func TestResolveHwmonDirs_FakeTree(t *testing.T) {
 		}
 	}
 
-	dirs, err := resolveHwmonDirs(dir)
+	dirs, err := resolveHwmonDirs(dir, nil)
 	if err != nil {
 		t.Fatalf("resolveHwmonDirs: %v", err)
 	}
@@ -3213,7 +3340,7 @@ func TestResolveHwmonDirs_FakeTree(t *testing.T) {
 	}
 
 	// A missing class path yields an empty map, not an error.
-	dirs, err = resolveHwmonDirs(filepath.Join(dir, "does-not-exist"))
+	dirs, err = resolveHwmonDirs(filepath.Join(dir, "does-not-exist"), nil)
 	if err != nil {
 		t.Errorf("resolveHwmonDirs on a missing tree: %v", err)
 	}
