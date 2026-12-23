@@ -8,11 +8,10 @@ A lightweight Linux utility for monitoring hardware temperatures and controlling
 - [Build](#build)
 - [Installation](#installation)
 - [Configuration](#configuration)
-  - [Inside temperature range object](#inside-temperature-range-object)
+  - [Fields](#fields)
   - [Listing GPUs (`--list-gpus`)](#listing-gpus---list-gpus)
   - [Listing hwmon devices (`--list-hwmon`)](#listing-hwmon-devices---list-hwmon)
   - [Auditioning fan sound (`--test-mode`)](#auditioning-fan-sound---test-mode)
-  - [Passively cooled / fanless GPUs](#passively-cooled--fanless-gpus)
 
 ## Requirements
 
@@ -114,45 +113,118 @@ Stops and removes the service, the unit and the binary files.
 
 ### Fields
 
-Use `curve-commander --write-config > config.yaml` to generate a config with one entry per detected GPU, UUIDs already filled in.
+Use `curve-commander --write-config > config.yaml` to generate a config with all detected GPUs and hwmon pwm controls.
 
-### Set daemon-wide
+```yaml
+update-ms:
+sensor-samples:
 
->- `update-ms` (int, optional, default 1000): Milliseconds between temperature checks. Values ≤ 0 are warned about and replaced with the default.
->- `sensor-samples` (int, optional, default 1): How many temperature readings to combine within each `update-ms` window, sampled evenly across it to smooth sensor noise. 1 = no smoothing. Negative setting is warned about and replaced with 1.
+sources:
+  name:
+    hwmon:
+    file:
+    smoothing:
+    power:
+
+curves:
+  name:
+    curve:
+    gamma:
+    temperature-ranges:
+      - max:
+        fan:
+        hysteresis:
+        hysteresis-up:
+        hysteresis-down:
+
+gpus:
+  - uuid:
+    critical-temp:
+    kill-processes:
+    limit-power:
+
+fans:
+  - gpu:
+  - hwmon:
+    channels: []
+    source:
+    curve-ref:
+    curve:
+    gamma:
+    floor-temperature:
+    min-fan-speed:
+    fan-offset: []
+    min-hold-s:
+    min-hold-w:
+    inputs:
+      - source:
+        curve:
+        gamma:
+        curve-ref:
+        floor-temperature:
+        min-hold-w:
+        temperature-ranges:
+          - max:
+            fan:
+            hysteresis:
+            hysteresis-up:
+            hysteresis-down:
+    temperature-ranges:
+      - max:
+        fan:
+        hysteresis:
+        hysteresis-up:
+        hysteresis-down:
+```
+
+#### Daemon-wide
+- **`update-ms:`** (int, optional, default 1000) Milliseconds between temperature checks. Values ≤ 0 are warned about and replaced with the default.
+- **`sensor-samples:`** (int, optional, default 1): How many temperature readings to combine within each `update-ms` window, sampled evenly across it to smooth sensor noise. 1 = no smoothing. Negative setting is warned about and replaced with 1.
+
+#### Top-level collections (`sources` and `curves`)
+
+- **`sources:`** (optional): named temperature sources (hwmon files, energy counters) with per-source smoothing; a fan's `source:` can also be a bare address string, so this section is only needed for nicknames, smoothing overrides or power counters.
+    - **`name:`** (required): name of the shared source
+- **`curves:`** (optional): named temp→% curve graphs shared by many fans.
+    - **`name:`** (required): name of the shared curve-ref
+#### Each `gpus:` entry
+
+- **`gpus:`** (optional): **card-level actions only** (critical-temp, kill-processes, limit-power).
+- **`- uuid:`** (string, required): The NVML UUID (see `--list-gpus`). Must be non-empty and unique within the config. Only GPUs whose UUID matches an entry are managed.
+- **`critical-temp:`** (int, optional, default 88): Temperature at which fans are set to 100 %. Values ≤ 0 fall back to the default. When the driver exposes hardware thermal thresholds via NVML, `critical-temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold.
+- **`kill-processes:`** (bool, optional, default false): When a GPU reaches `critical-temp`, terminate all compute and graphics processes using it. Off by default. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. **Note: killing processes can take down a desktop session.**
+- **`limit-power:`** (int, optional): Maximum power draw for this card in **watts**. Values outside the device's supported range are clamped automatically. Omit or set to 0 to leave at default. Negative values are rejected. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts.
+
+#### Each `fans:` entry
+
+- **`fans:`** the fan list: one uniform item type, exactly one of `gpu:` / `hwmon:` saying which physical fan(s) it drives.
+- **`- gpu:`** (string): The NVML UUID of the card whose fans this item drives; drives all fans on the card by default. Mutually exclusive with `hwmon:`.
+- **`- hwmon:`** (string): The hwmon device name (see `--list-hwmon` or `/sys/class/hwmon/*/name`) whose `pwmN` channels this item drives. Mutually exclusive with `gpu:`.
+- **`channels:`** (list of int, optional): Which physical channels to drive. GPU items take NVML fan indices (default: all fans on the card); hwmon items take 1-based pwmN file numbers (required; channel N drives `pwmN`, matching sysfs).
+- **`inputs:`** (list, optional): Mix several temperature sources into one fan: each input has its own `source:` and its own curve keys (`curve:`, `gamma:`, `temperature-ranges:` or `curve-ref:`), plus its own `floor-temperature:` and `min-hold-w:`. Each input turns its source's temperature into a percentage through its own curve; the fan runs at the **highest percentage any input demands**, the common case being case fans reacting to whichever of CPU or GPU is hotter, each source with its own idea of what counts as hot. With `inputs:` present, the entry's flat `source:` / `curve-ref:` / `temperature-ranges:` / `curve:` / `gamma:` / `floor-temperature:` / `min-hold-w:` keys are a validation error: they belong on the inputs. The fan-level `min-hold-s:`, `min-fan-speed:`, `fan-offset:` and `channels:` still apply to the whole fan. The flat form (no `inputs:`) remains exactly as documented above.
+- **`- source:`** (string, optional): The temperature this fan reacts to: a name from `sources:`, or a bare address `gpu:<uuid>`, `<hwmon-name>[@<device>]:<filename>` or `/absolute/path`. GPU items default to the card's own temperature.
+- **`curve-ref:`** (string, optional): Name a graph from `curves:` to use as this fan's temp→% shape. Mutually exclusive with inline curve keys.
+- **`curve:`** (string, optional, default step): How fan speed maps across the ranges: `step` (constant per range, `hysteresis` applies), `ramp` (straight lines between the control points), `scurve` (smoothstep S-curve per segment: slower near each control point, fastest mid-segment) or `gcurve` (power curve `frac^gamma` per segment, see `gamma`). In the eased modes each range is a control point at its `max`: the curve passes exactly through (max, fan), flat below the first and above the last point. In `step`, fan is instead the constant speed for the whole band below `max`. Anything but `step` makes speed a pure function of temperature => `hysteresis` unused. Unknown values are rejected.
+- **`gamma:`** (float, optional, default 2): `gcurve` exponent only: < 1 front-loads speed (fans respond early, then ease off), > 1 back-loads it (quiet until near the top). Ignored unless `curve: gcurve`.
+- **`min-fan-speed:`** (int, optional, default 0): Lowest fan speed % the daemon will ever command, in any mode. Setting to whatever % your fan cuts off/starts at prevents fans from stopping, ignoring any configured ranges. **Note: does not prevent `floor-temperature` from handing over control to firmware below the floor.**
+- **`fan-offset:`** (list of int, optional): Per-fan-control percentage offsets, applied to speed after curve evaluation. Can be negative. Results are clamped to 0–100. Missing entries default to 0, extra entries give a warning.
+- **`floor-temperature:`** (int, optional, default 0): Lowest temperature the daemon manages. Below it, fan control is set to auto (driver/firmware policy), and the daemon only watches the temperature; ranges are only consulted at or above the floor. Every range's `max` must therefore exceed the floor: a floor at or above the first range's `max` is rejected at validation. A floor at or above a matching `gpus:` entry's `critical-temp` is likewise rejected. Negative values are set to 0. At the default 0 the feature is disabled.
+- **`min-hold-s:`** (int, optional): Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, preventing flapping inside the window. Negative values are set to 0.
+- **`min-hold-w:`** (int, optional): Minimum power drop in **watts**, before a fan speed decrease is allowed. Complements `min-hold-s`: with stable power the raised speed is held indefinitely, suppressing sawtooth pattern. The sign is ignored: a negative value is treated as its magnitude. Validation error unless the fan's source supplies power (gpu: sources do, via NVML; sysfs sources only with a `power:` address in `sources:`).
+
+#### Each `temperature-ranges:` entry
+
+These keys also appear inside `inputs:` entries and inside `curves:` entries.
+
+- **`temperature-ranges:`** (array of objects): Ordered ranges that map temperature to fan speed %. Each `max` must be greater than the previous range's. No gaps; lower bound is always the max of the previous range, with `floor-temperature` as the lowest.
+- **`- max:`** (int, required): Upper bound (exclusive), ranges are half-open `[min, max)` with the lower bound derived; for the first range the lower bound is `floor-temperature`. For the last range the upper bound is unbounded: any temperature ≥ its lower bound maps to it.
+- **`fan:`** (int, required): Fan speed percentage: 0–100. In `step` it is the speed for the whole band `[min, max)`; in the eased modes it is the speed at `max` (a control point the curve passes through).
+- **`hysteresis:`** (int, optional): Deadband in °C to prevent fan oscillation when temperature hovers at a boundary. Applied to **both** directions unless overridden per direction.
+- **`hysteresis-up:`** (int, optional): Optional per-direction override: deadband in °C applied when temperature **rises** into a hotter range. Set to `0` to make rising transitions immediate regardless of `hysteresis`. Must be ≥ 0.
+- **`hysteresis-down:`** (int, optional): Optional per-direction override: deadband in °C applied when temperature **falls** into a cooler range. Set to `0` to make falling transitions immediate regardless of `hysteresis`. Must be ≥ 0.
+
 ---
 
->- `sources:` (optional): named temperature sources (hwmon files, energy counters) with per-source smoothing; a fan's `source:` can also be a bare address string, so this section is only needed for nicknames, smoothing overrides or power counters.
----
->- `curves:` (optional): named temp→% curve graphs shared by many fans.
----
->- `gpus:` (optional): **card-level actions only** (critical-temp, kill-processes, limit-power). Curve and fan-speed keys moved to `fans:` and are a validation error here.
->   - **- `uuid`** (string, required): The NVML UUID (see `--list-gpus`). Must be non-empty and unique within the config. Only GPUs whose UUID matches an entry are managed.
->   - **`critical-temp`** (int, optional, default 88): Temperature at which fans are set to 100 %. Values ≤ 0 fall back to the default. When the driver exposes hardware thermal thresholds via NVML, `critical-temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold.
->   - **`kill-processes`** (bool, optional, default false): When a GPU reaches `critical-temp`, terminate all compute and graphics processes using it. Off by default. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. **Note: killing processes can take down a desktop session.**
->   - **`limit-power`** (int, optional): Maximum power draw for this card in **watts**. Values outside the device's supported range are clamped automatically. Omit or set to 0 to leave at default. Negative values are rejected. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts.
----
->- `fans:` the fan list: one uniform item type, exactly one of `gpu:` / `hwmon:` saying which physical fan(s) it drives.
->    - **- `gpu`** (string): The NVML UUID of the card whose fans this item drives; drives all fans on the card by default. Mutually exclusive with `hwmon:`.
->    - **`hwmon`** (string): The hwmon device name (see `--list-hwmon` or `/sys/class/hwmon/*/name`) whose `pwmN` channels this item drives. Mutually exclusive with `gpu:`.
->    - **`channels`** (list of int, optional): Which physical channels to drive. GPU items take NVML fan indices (default: all fans on the card); hwmon items take 1-based pwmN file numbers (required; channel N drives `pwmN`, matching sysfs).
->    - **`source`** (string, optional): The temperature this fan reacts to: a name from `sources:`, or a bare address `gpu:<uuid>`, `<hwmon-name>[@<device>]:<filename>` or `/absolute/path`. GPU items default to the card's own temperature.
->    - **`curve-ref`** (string, optional): Name a graph from `curves:` to use as this fan's temp→% shape. Mutually exclusive with inline curve keys.
->    - **`curve`** (string, optional, default step): How fan speed maps across the ranges: `step` (constant per range, `hysteresis` applies), `ramp` (straight lines between the control points), `scurve` (smoothstep S-curve per segment: slower near each control point, fastest mid-segment) or `gcurve` (power curve `frac^gamma` per segment, see `gamma`). In the eased modes each range is a control point at its `max`: the curve passes exactly through (max, fan), flat below the first and above the last point. In `step`, fan is instead the constant speed for the whole band below `max`. Anything but `step` makes speed a pure function of temperature => `hysteresis` unused. Unknown values are rejected.
->    - **`gamma`** (float, optional, default 2): `gcurve` exponent only: < 1 front-loads speed (fans respond early, then ease off), > 1 back-loads it (quiet until near the top). Ignored unless `curve: gcurve`.
->    - **`min-fan-speed`** (int, optional, default 0): Lowest fan speed % the daemon will ever command, in any mode. Setting to whatever % your fan cuts off/starts at prevents fans from stopping, ignoring any configured ranges. **Note: does not prevent `floor-temperature` from handing over control to firmware below the floor.**
->    - **`fan-offset`** (list of int, optional): Per-fan-control percentage offsets, applied to speed after curve evaluation. Can be negative. Results are clamped to 0–100. Missing entries default to 0, extra entries give a warning.
->    - **`floor-temperature`** (int, optional, default 0): Lowest temperature the daemon manages. Below it, fan control is set to auto (driver/firmware policy), and the daemon only watches the temperature; ranges are only consulted at or above the floor. Every range's `max` must therefore exceed the floor: a floor at or above the first range's `max` is rejected at validation. A floor at or above a matching `gpus:` entry's `critical-temp` is likewise rejected. Negative values are set to 0. At the default 0 the feature is disabled.
->    - **`min-hold-s`** (int, optional): Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, preventing flapping inside the window. Negative values are set to 0.
->    - **`min-hold-w`** (int, optional): Minimum power drop in **watts**, before a fan speed decrease is allowed. Complements `min-hold-s`: with stable power the raised speed is held indefinitely, suppressing sawtooth pattern. The sign is ignored: a negative value is treated as its magnitude. Validation error unless the fan's source supplies power (gpu: sources do, via NVML; sysfs sources only with a `power:` address in `sources:`).
->    - **`temperature-ranges`** (array of objects): Ordered ranges that map temperature to fan speed %. Each `max` must be greater than the previous range's. No gaps; lower bound is always the max of the previous range, with `floor-temperature` as the lowest.
-       - -**`max`** (int, required): Upper bound (exclusive), ranges are half-open `[min, max)` with the lower bound derived; for the first range the lower bound is `floor-temperature`. For the last range the upper bound is unbounded: any temperature ≥ its lower bound maps to it.
-      - **`fan`** (int, required): Fan speed percentage: 0–100. In `step` it is the speed for the whole band `[min, max)`; in the eased modes it is the speed at `max` (a control point the curve passes through).
-      - **`hysteresis`** (int, optional): Deadband in °C to prevent fan oscillation when temperature hovers at a boundary. Applied to **both** directions unless overridden per direction.
-      - **`hysteresis-up`** (int, optional): Optional per-direction override: deadband in °C applied when temperature **rises** into a hotter range. Set to `0` to make rising transitions immediate regardless of `hysteresis`. Must be ≥ 0.
-      - **`hysteresis-down`** (int, optional): Optional per-direction override: deadband in °C applied when temperature **falls** into a cooler range. Set to `0` to make falling transitions immediate regardless of `hysteresis`. Must be ≥ 0.
->    - **`inputs`** (list, optional): Mix several temperature sources into one fan: each input has its own `source:` and its own curve keys (`curve:`, `gamma:`, `temperature-ranges:` or `curve-ref:`), plus its own `floor-temperature:` and `min-hold-w:`. Each input turns its source's temperature into a percentage through its own curve; the fan runs at the **highest percentage any input demands**, the common case being case fans reacting to whichever of CPU or GPU is hotter, each source with its own idea of what counts as hot. With `inputs:` present, the entry's flat `source:` / `curve-ref:` / `temperature-ranges:` / `curve:` / `gamma:` / `floor-temperature:` / `min-hold-w:` keys are a validation error: they belong on the inputs. The fan-level `min-hold-s:`, `min-fan-speed:`, `fan-offset:` and `channels:` still apply to the whole fan. The flat form (no `inputs:`) remains exactly as documented above.
----
 ***YAML gotcha:*** integers with a leading zero are parsed as octal, so `min-fan-speed: 010` means 8, not 10.
 
  Using consecutive ranges with the **same `fan`** can produce a constant plateau spanning both (e.g. `max: 1 and speed: 50` + `max: 47 and speed: 50` holds 50 % up to 47 °C).
@@ -163,44 +235,112 @@ All curve modes for the same ranges (`max: 30/45/60/75/80`, `fan: 15/30/50/70/80
 
 ### Sample `config.yaml`:
 
+Minimum config, one GPU controlling its own fans, everything left to default.
+
 ```yaml
-update-ms: 1000
+fans:
+  - gpu: GPU-UUID-CHANGE-ME-1
+    temperature-ranges:
+      - max: 35
+        fan: 35
+      - max: 80
+        fan: 75
+      - max: 84
+        fan: 100
+```
 
-# DRY via plain YAML anchors: both cards can share these ranges below,
-# or you can define ranges inside each fans: item.
-default-ranges: &ranges
-  - max: 40
-    fan: 30
-    hysteresis: 3
-  - max: 60
-    fan: 40
-    hysteresis: 3
-  - max: 80
-    fan: 70
-    hysteresis: 3
-  - max: 100
-    fan: 100
-    hysteresis: 3
+Or control everything with anything
 
-gpus: # card-level actions only
-  - uuid: GPU-8f2b1c4d-REPLACE-ME
-    critical-temp: 88
-    kill-processes: false
-    limit-power: 450
-  - uuid: GPU-1a2b3c4d-REPLACE-ME
+```yaml
+update-ms: 1500
+sensor-samples: 3
+
+sources:
+   cpu:
+     hwmon: k10temp
+     file: temp1_input
+     smoothing: median
+     power: /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj
+
+curves:
+  shared:
+    temperature-ranges:
+      - max: 40
+        fan: 30
+      - max: 80
+        fan: 70
+    curve: gcurve
+    gamma: 1.7
+  case-fans:
+    curve: step
+    temperature-ranges:
+      - max: 50
+        fan: 30
+        hysteresis-up: 5
+        hysteresis-down: 5
+      - max: 70
+        fan: 60
+        hysteresis-up: 5
+        hysteresis-down: 5
+      - max: 90
+        fan: 100
+
+gpus:
+  - uuid: GPU-UUID-1
     critical-temp: 86
+    kill-processes: false
+    limit-power: 425
+  - uuid: GPU-UUID-2
+    critical-temp: 86
+    kill-processes: false
+    limit-power: 350
 
 fans:
-  - gpu: GPU-8f2b1c4d-REPLACE-ME # all fans, own temp: the common case
-    temperature-ranges: *ranges
-  - gpu: GPU-1a2b3c4d-REPLACE-ME
-    min-fan-speed: 50
-    min-hold-s: 25
-    temperature-ranges: # independent range config
-      - max: 50
-        fan: 20
-      - max: 80
-        fan: 77
+  - gpu: GPU-UUID-1
+    curve-ref: shared
+    min-fan-speed: 10
+    fan-offset: [-2, 1]
+    min-hold-s: 60
+    min-hold-w: 25
+  - hwmon: it8686_80060607
+    channels: [1, 2]
+    source: gpu:GPU-UUID-2
+    curve-ref: case-fans
+    min-fan-speed: 20
+
+# these fans listen to the CPU's temperature
+  - hwmon: it8686_80060607
+    channels: [3, 4]
+    source: cpu
+    min-fan-speed: 0
+    curve: gcurve
+    gamma: 3.5
+    temperature-ranges:  # curve points can be defined in-line
+      - max: 1           # or with curve-ref, not both
+        fan: 1
+      - max: 85
+        fan: 45
+      - max: 95
+        fan: 60
+# these hwmon fans listen to multiple temperatures from different sources
+  - hwmon: it8686_80060607
+    channels: [5, 6]
+    inputs:
+      - source: cpu           # the CPU's temperature curve
+        curve: gcurve
+        gamma: 1.7
+        temperature-ranges:
+          - max: 70
+            fan: 30
+          - max: 95
+            fan: 80
+      - source: gpu:GPU-UUID-1  # the GPU's temperature curve
+        curve: step
+        temperature-ranges:
+          - max: 60
+            fan: 30
+          - max: 85
+            fan: 100
 ```
 
 ### Listing GPUs (`--list-gpus`)
@@ -227,8 +367,6 @@ curve-commander --test-mode
 
 Opens an interactive TUI listing every controllable gpu and hwmon fan channel the system exposes, with their current speed% and rpm readings. Select a row with up/down, type a speed % and press Enter to put it in manual control, or step it by 1% with `+`/`-`. `a` returns the selected row to automatic control; `q` (or Ctrl-C) quits and returns every touched channel to its startup control mode. When there are more rows than fit on screen, the list scrolls to keep the selected row visible (the footer shows the visible range). Device header rows are selectable too: typing a speed, stepping with `+`/`-`, or pressing `a` on a header acts on every channel of that device at once.
 
-**Note:** NVML reports GPU fan speed as a percentage, not RPM, so GPU rows have no readout.
-
 ### Validating and previewing a config (`--read-config`)
 
 ```
@@ -236,7 +374,3 @@ curve-commander --read-config < config.yaml
 ```
 
 Reads a config from stdin, validates it (errors go to stderr, exit status is non-zero when invalid) and prints a fan-curve preview per `fans:` entry to stdout.
-
-### Passively cooled / fanless GPUs
-
-If no GPU on the system exposes controllable fans (e.g. passively cooled cards), those GPUs' fan entries are disabled with a warning and the daemon keeps running in **power-limit-only mode**: configured power limits are applied once at startup and persist in the driver. It only refuses to start (non-zero exit) when _nothing_ is manageable: no enabled `fans:` entry and no `gpus:` card action matching a device.
