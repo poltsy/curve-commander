@@ -2938,6 +2938,30 @@ func TestCounterPowerW(t *testing.T) {
 	}
 }
 
+// Some hwmon devices expose a writable pwm%d but no pwm%d_enable file at all
+// (corsair-cpro, aquacomputer, max6639, ...); writeSysfsChannel must treat the
+// missing enable file as "no manual-mode gate", not a failure. A dangling
+// symlink reproduces the ENOENT a plain tmpdir would mask by creating the file.
+func TestWriteSysfsChannel_ToleratesMissingEnableFile(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, "no-such-dir", "pwm1_enable"), filepath.Join(dir, "pwm1_enable")); err != nil {
+		t.Fatal(err)
+	}
+	f := &FanConfig{
+		sysfsDir:      dir,
+		pwmEnableMemo: []int{-1}, // enable file absent: nothing to restore
+		pwmManualSet:  make([]bool, 1),
+	}
+	if err := f.writeSysfsChannel(0, 50); err != nil {
+		t.Fatalf("writeSysfsChannel with missing enable file: %v", err)
+	}
+	if got, err := readIntFile(filepath.Join(dir, "pwm1")); err != nil || got != 128 {
+		t.Errorf("pwm1 after 50%% = (%d, %v), want 128", got, err)
+	}
+	// Restore is a no-op when there was no startup enable value to put back.
+	f.restoreSysfsEnable()
+}
+
 func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 	dir := t.TempDir()
 	f := &FanConfig{

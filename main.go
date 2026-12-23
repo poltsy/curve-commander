@@ -2120,16 +2120,20 @@ func (f *FanConfig) pwmFileN(dim int) int {
 	return dim + 1
 }
 
-// writeSysfsChannel commands one pwm channel of the hwmon device
-// channel dim drives pwm{pwmFileN(dim)} and the first write flips that channel's
-// pwmN_enable to manual (1)
-// our config space is 0-100%, while the driver's sysfs is 0-255
+// writeSysfsChannel commands one pwm channel of the hwmon device channel dim drives
+// pwm{pwmFileN(dim)} and the first write flips that channel's pwmN_enable to manual (1)
+// our config space is 0-100%, while every in-tree hwmon driver that accepts a writable
+// pwm%d input (it87, nct6775, f71805f, dme1737, the platform/USB fan controllers) is
+// 0-255 rescaling to its own hardware internally. nct6775's pwm%d_max is a separate
+// chip register, not a scale for pwm%d, so scaling writes by it would be wrong
 func (f *FanConfig) writeSysfsChannel(channel, speedPct int) error {
 	fileN := f.pwmFileN(channel)
 	enablePath := filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d_enable", fileN))
 	pwmPath := filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d", fileN))
 	if !f.pwmManualSet[channel] {
-		if err := os.WriteFile(enablePath, []byte("1\n"), 0o644); err != nil {
+		// Some hwmon devices (corsair-cpro, aquacomputer, max6639, ...)
+		// expose a writable pwm%d but no pwm%d_enable, ENOENT is fine here
+		if err := os.WriteFile(enablePath, []byte("1\n"), 0o644); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		f.pwmManualSet[channel] = true
@@ -2163,7 +2167,9 @@ func (f *FanConfig) releaseToDriver() {
 }
 
 // restoreSysfsEnable puts every pwm channel's enable file back to the value it
-// had at startup, undoing the manual-mode flip writeSysfsChannel made.
+// had at startup, undoing the manual-mode flip writeSysfsChannel made. Chips
+// with no enable file (memo -1) latch the last commanded speed in hardware;
+// there is nothing to restore and no sysfs knob that could take it back.
 func (f *FanConfig) restoreSysfsEnable() {
 	for c := range f.pwmEnableMemo {
 		if err := f.releaseSysfsChannel(c); err != nil {
