@@ -136,7 +136,7 @@ Use `curve-commander --write-config > config.yaml` to generate a config with one
 >    - **- `gpu`** (string): The NVML UUID of the card whose fans this item drives; drives all fans on the card by default. Mutually exclusive with `hwmon:`.
 >    - **`hwmon`** (string): The hwmon device name (see `--list-hwmon` or `/sys/class/hwmon/*/name`) whose `pwmN` channels this item drives. Mutually exclusive with `gpu:`.
 >    - **`channels`** (list of int, optional): Which physical channels to drive. GPU items take NVML fan indices (default: all fans on the card); hwmon items take 1-based pwmN file numbers (required; channel N drives `pwmN`, matching sysfs).
->    - **`source`** (string, optional): The temperature this fan reacts to: a name from `sources:`, or a bare address `gpu:<uuid>`, `<hwmon-name>:<filename>` or `/absolute/path`. GPU items default to the card's own temperature.
+>    - **`source`** (string, optional): The temperature this fan reacts to: a name from `sources:`, or a bare address `gpu:<uuid>`, `<hwmon-name>[@<device>]:<filename>` or `/absolute/path`. GPU items default to the card's own temperature.
 >    - **`curve-ref`** (string, optional): Name a graph from `curves:` to use as this fan's temp→% shape. Mutually exclusive with inline curve keys.
 >    - **`curve`** (string, optional, default step): How fan speed maps across the ranges: `step` (constant per range, `hysteresis` applies), `ramp` (straight lines between the control points), `scurve` (smoothstep S-curve per segment: slower near each control point, fastest mid-segment) or `gcurve` (power curve `frac^gamma` per segment, see `gamma`). In the eased modes each range is a control point at its `max`: the curve passes exactly through (max, fan), flat below the first and above the last point. In `step`, fan is instead the constant speed for the whole band below `max`. Anything but `step` makes speed a pure function of temperature => `hysteresis` unused. Unknown values are rejected.
 >    - **`gamma`** (float, optional, default 2): `gcurve` exponent only: < 1 front-loads speed (fans respond early, then ease off), > 1 back-loads it (quiet until near the top). Ignored unless `curve: gcurve`.
@@ -217,7 +217,7 @@ Prints each GPU's device index, name, UUID, fan count, current temperature, cumu
 curve-commander --list-hwmon
 ```
 
-Prints every device under `/sys/class/hwmon` that exposes pwm channels or `tempN_input` file. Devices without a name file are listed as `<unnamed>`: they can only be addressed by absolute path.
+Prints every device under `/sys/class/hwmon` exposing pwm channels or `tempN_input` file. Devices without a name file are listed as `<unnamed>`, and can only be addressed by absolute path. When a device has one, its `device:` line shows the bus address: that is the `<device>` discriminator when several chips share a name.
 
 ### Auditioning fan sound (`--test-mode`)
 

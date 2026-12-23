@@ -2448,9 +2448,12 @@ func TestParseSourceAddress(t *testing.T) {
 		{ref: "gpu:", wantOK: false},          // empty UUID
 		{ref: "gpu:  ", wantOK: false},        // empty UUID after trim
 		{ref: "bare-filename", wantOK: false}, // no context to resolve
-		{ref: "a:b:c", wantOK: false},         // filename may not contain ":"
-		{ref: ":temp1_input", wantOK: false},  // empty hwmon name
-		{ref: "hwmon:", wantOK: false},        // empty filename
+		{ref: "jc42@6-0018:temp1_input", kind: sourceHwmon, hwmon: "jc42@6-0018", file: "temp1_input", wantOK: true}, // device discriminator
+		{ref: "a:b:c", kind: sourceHwmon, hwmon: "a:b", file: "c", wantOK: true},                                     // name that itself contains ":"
+		{ref: "a:b:c:d", wantOK: false},            // too many parts
+		{ref: ":temp1_input", wantOK: false},       // empty hwmon name
+		{ref: "hwmon:", wantOK: false},             // empty filename
+		{ref: "hwmon::temp1_input", wantOK: false}, // empty middle segment
 	}
 	for _, tt := range tests {
 		spec, err := parseSourceAddress(tt.ref)
@@ -3150,13 +3153,33 @@ func TestResolveHwmonDirs_FakeTree(t *testing.T) {
 	mk("hwmon0", "it8686_80060607")
 	mk("hwmon1", "nvme")
 	mk("hwmon2", "it8686_80060607") // duplicate name: first directory wins
+	// Bus-address discriminator symlinks, as sysfs exposes them.
+	for link, target := range map[string]string{
+		filepath.Join(dir, "hwmon0", "device"): "../../../6-0018",
+		filepath.Join(dir, "hwmon1", "device"): "../../../nvme1",
+		filepath.Join(dir, "hwmon2", "device"): "../../../6-0019",
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatalf("symlink %s: %v", link, err)
+		}
+	}
 
 	dirs, err := resolveHwmonDirs(dir)
 	if err != nil {
 		t.Fatalf("resolveHwmonDirs: %v", err)
 	}
-	if len(dirs) != 2 {
-		t.Fatalf("resolveHwmonDirs = %v, want 2 unique names", dirs)
+	// 2 bare names + 3 "name@device" discriminators.
+	if len(dirs) != 5 {
+		t.Fatalf("resolveHwmonDirs = %v, want 2 bare names + 3 device keys", dirs)
+	}
+	if got := dirs["it8686_80060607@6-0018"]; got != filepath.Join(dir, "hwmon0") {
+		t.Errorf("it8686_80060607@6-0018 -> %q, want %q", got, filepath.Join(dir, "hwmon0"))
+	}
+	if got := dirs["it8686_80060607@6-0019"]; got != filepath.Join(dir, "hwmon2") {
+		t.Errorf("it8686_80060607@6-0019 -> %q, want %q", got, filepath.Join(dir, "hwmon2"))
+	}
+	if got := dirs["nvme@nvme1"]; got != filepath.Join(dir, "hwmon1") {
+		t.Errorf("nvme@nvme1 -> %q, want %q", got, filepath.Join(dir, "hwmon1"))
 	}
 	if got := dirs["it8686_80060607"]; got != filepath.Join(dir, "hwmon0") {
 		t.Errorf("it8686_80060607 -> %q, want the first match %q", got, filepath.Join(dir, "hwmon0"))

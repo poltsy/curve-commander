@@ -121,7 +121,7 @@ type CurveGraph struct {
 // so after validation Inputs is the only place these live.
 type fanInput struct {
 	// Source is a name from sources: or a bare address string:
-	// gpu:<uuid> | <hwmon-name>:<filename> | /absolute/path/to/hwmon/temp/file
+	// gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /absolute/path/to/hwmon/temp/file
 	Source string `yaml:"source"`
 	// CurveRef names a graph in curves: resolved into the inline curve keys
 	// at validation time. Mutually exclusive with inline curve keys.
@@ -260,7 +260,7 @@ type sourceKind int
 
 const (
 	sourceGPU   sourceKind = iota // NVML board temperature, keyed by UUID
-	sourceHwmon                   // <hwmon-name>:<filename> under /sys/class/hwmon
+	sourceHwmon                   // <hwmon-name>[@<device>]:<filename> under /sys/class/hwmon
 	sourcePath                    // absolute sysfs path
 )
 
@@ -270,10 +270,9 @@ const (
 )
 
 // SourceSpec addresses one temperature source. The YAML form is either a
-// scalar address string (gpu:<uuid> | <hwmon-name>:<filename> | /abs/path,
-// same grammar as a fan's source:) or a map with hwmon/file/smoothing/power.
-// smoothing applies to the per-source sample combine; power names an optional
-// cumulative energy-counter file whose deltas gate min-hold-w.
+// scalar address string: gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /abs/path
+// or a map with hwmon/file/smoothing/power, smoothing applies to the per-source
+// sample combine, power names an optional cumulative energy-counter file for min-hold-w
 type SourceSpec struct {
 	Kind      sourceKind `yaml:"-"`
 	GPUUUID   string     `yaml:"-"`
@@ -330,8 +329,10 @@ func (s SourceSpec) suppliesPower() bool {
 }
 
 // parseSourceAddress parses a bare source address:
-// gpu:<uuid> | <hwmon-name>:<filename> | /absolute/path
+// gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /absolute/path
 // unqualified bare filename has no context to resolve against and is rejected
+// the optional @<device> discriminator picks one instance when several hwmon
+// chips share the same name
 func parseSourceAddress(ref string) (SourceSpec, error) {
 	ref = strings.TrimSpace(ref)
 	if strings.HasPrefix(ref, "gpu:") {
@@ -344,10 +345,18 @@ func parseSourceAddress(ref string) (SourceSpec, error) {
 	if strings.HasPrefix(ref, "/") {
 		return SourceSpec{Kind: sourcePath, Path: ref}, nil
 	}
-	if hwmon, file, ok := strings.Cut(ref, ":"); ok && hwmon != "" && file != "" && !strings.Contains(file, ":") {
-		return SourceSpec{Kind: sourceHwmon, Hwmon: hwmon, File: file}, nil
+	parts := strings.Split(ref, ":")
+	if len(parts) == 2 || (len(parts) == 3 && parts[1] != "") {
+		name, file := parts[0], parts[len(parts)-1]
+		key := name
+		if len(parts) == 3 {
+			key = parts[0] + ":" + parts[1]
+		}
+		if name != "" && file != "" {
+			return SourceSpec{Kind: sourceHwmon, Hwmon: key, File: file}, nil
+		}
 	}
-	return SourceSpec{}, fmt.Errorf("cannot resolve %q: expected gpu:<uuid>, <hwmon-name>:<filename>, or /absolute/path", ref)
+	return SourceSpec{}, fmt.Errorf("cannot resolve %q: expected gpu:<uuid>, <hwmon-name>[@<device>]:<filename>, or /absolute/path", ref)
 }
 
 // readIntFile reads one sysfs integer file, the unit every hwmon attribute uses for temperatures (milli-°C).
@@ -366,8 +375,10 @@ func readIntFile(path string) (int, error) {
 
 // resolveHwmonDirs maps hwmon device names to their sysfs directories by
 // reading /sys/class/hwmon/hwmon*/name. Duplicate names are common (one name
-// per chip instance); the first directory wins and the duplicate is warned
-// about. classPath is a parameter so tests can point at a fake tree.
+// per chip instance); the bare name resolves to the first directory and the
+// duplicate is warned about. Each named device whose sysfs dir has a device
+// symlink also gets a "name@device" key, discriminating same-name instances
+// by bus address. classPath is a parameter so tests can point at a fake tree.
 func resolveHwmonDirs(classPath string) (map[string]string, error) {
 	paths, err := filepath.Glob(filepath.Join(classPath, "hwmon*", "name"))
 	if err != nil {
@@ -384,8 +395,13 @@ func resolveHwmonDirs(classPath string) (map[string]string, error) {
 		if name == "" {
 			continue
 		}
+		if target, err := os.Readlink(filepath.Join(filepath.Dir(path), "device")); err == nil {
+			if dev := filepath.Base(target); dev != "" && dev != "." {
+				dirs[name+"@"+dev] = filepath.Dir(path)
+			}
+		}
 		if _, dup := dirs[name]; dup {
-			dedupedLog.logf("WARN: duplicate hwmon name %q (%s and earlier); using the first match.", name, path)
+			dedupedLog.logf("WARN: duplicate hwmon name %q (%s and earlier); the bare name picks the first match; use <name>@<device> to pick one.", name, path)
 			continue
 		}
 		dirs[name] = filepath.Dir(path)
@@ -2311,6 +2327,7 @@ func readHwmonDirs() map[string]string {
 type pwmFanDevice struct {
 	Dir      string // the device's directory base name under the class path (e.g. hwmon11)
 	Name     string // hwmon device name (from the device's name file); "" when nameless
+	Device   string // bus-address discriminator; "" when absent
 	Channels []int  // sorted 1-based pwmN file numbers (channel N drives pwmN, matching sysfs)
 	Temps    []int  // sorted tempN numbers of the device's tempN_input files
 	Fans     []int  // sorted fanN numbers of the device's fanN_input tachometer files
@@ -2365,6 +2382,9 @@ func scanHwmonPWMDevice(dir string) (pwmFanDevice, bool) {
 	dev := pwmFanDevice{Dir: filepath.Base(dir)}
 	if nameData, err := os.ReadFile(filepath.Join(dir, "name")); err == nil {
 		dev.Name = strings.TrimSpace(string(nameData))
+	}
+	if target, err := os.Readlink(filepath.Join(dir, "device")); err == nil {
+		dev.Device = filepath.Base(target)
 	}
 	files, err := os.ReadDir(dir)
 	if err != nil {
@@ -2425,6 +2445,9 @@ func listHwmon() int {
 			name = "<unnamed>"
 		}
 		fmt.Printf("\n%s: %s\n", dev.Dir, name)
+		if dev.Device != "" {
+			fmt.Printf("  device: %s\n", dev.Device)
+		}
 		if len(dev.Channels) > 0 {
 			chans := make([]string, len(dev.Channels))
 			for i, c := range dev.Channels {
@@ -2557,7 +2580,8 @@ sensor-samples: 1
 
 # --- optional named sources: per-source smoothing or a power counter ---------
 # Only needed for a nickname or per-source behavior; any fan's source: can
-# instead be a bare address: gpu:<uuid> | <hwmon-name>:<filename> | /abs/path
+# instead be a bare address: gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /abs/path
+# (@<device> is the bus address --list-hwmon prints; use it when several chips share a name)
 # sources:
 #   cpu:
 #     hwmon: k10temp               # device name: contents of /sys/class/hwmon/hwmon*/name (--list-hwmon shows name→dir)

@@ -4,7 +4,7 @@ update-ms: 1500
 sensor-samples: 3
 
 # shared temperature source; any fan's source: can be a bare address:
-# gpu:<uuid> | <hwmon-name>:<filename> | /absolute/path/to/hwmon
+# gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /absolute/path/to/hwmon
 sources:
    cpu:
      hwmon: k10temp     # device name: contents of /sys/class/hwmon/hwmon*/name
