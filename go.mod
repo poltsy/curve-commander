@@ -1,6 +1,6 @@
 module github.com/poltsy/curve-commander
 
-go 1.21
+go 1.22
 
 require github.com/NVIDIA/go-nvml v0.13.5-0
 

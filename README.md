@@ -22,7 +22,7 @@ A lightweight Linux utility for monitoring hardware temperatures and controlling
 
 ### Prerequisites
 
-- **Go 1.21 or newer**: install via your distribution's package management:
+- **Go 1.22 or newer**: install via your distribution's package management:
 
   ```bash
   # Debian/Ubuntu

@@ -125,7 +125,6 @@ func buildHwmonTestRows(classPath string) []testRow {
 			}
 		}
 		for dim, c := range dev.Channels {
-			dim := dim
 			pwmPath := filepath.Join(dir, fmt.Sprintf("pwm%d", c))
 			fanPath := filepath.Join(dir, fmt.Sprintf("fan%d_input", c))
 			rows = append(rows, testRow{
@@ -177,7 +176,6 @@ func buildGPUTestRows(gpuDeviceCount int) []testRow {
 		}
 		group := fmt.Sprintf("GPU %d (%s):", i, name)
 		for f := 0; f < fanCount; f++ {
-			f := f
 			rows = append(rows, testRow{
 				group: group,
 				ch:    fmt.Sprintf("fan%d", f),

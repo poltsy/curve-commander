@@ -605,13 +605,7 @@ func easedSpeedForTemperature(temp int, ranges []TemperatureRange, ease func(flo
 // clamps the result to 0-100 and re-imposes the min-fan-speed floor, so
 // negative offsets can never command a fan below its floor.
 func applyFanOffset(speed, offset, minFanSpeed int) int {
-	speed += offset
-	if speed < 0 {
-		speed = 0
-	}
-	if speed > 100 {
-		speed = 100
-	}
+	speed = max(0, min(100, speed+offset))
 	if speed < minFanSpeed {
 		speed = minFanSpeed
 	}
@@ -719,7 +713,7 @@ func (d *logDeduper) remember(key string) bool {
 		return false
 	}
 	if len(d.seen) >= maxDedupEntries {
-		d.seen = make(map[string]bool)
+		clear(d.seen)
 	}
 	d.seen[key] = true
 	return true
@@ -1003,10 +997,8 @@ func addSource(config *Config, spec SourceSpec) int {
 	if spec.Smoothing == "" {
 		spec.Smoothing = smoothingMedian
 	}
-	for i, existing := range config.sourceList {
-		if existing == spec {
-			return i
-		}
+	if i := slices.Index(config.sourceList, spec); i >= 0 {
+		return i
 	}
 	config.sourceList = append(config.sourceList, spec)
 	return len(config.sourceList) - 1
@@ -1184,18 +1176,15 @@ func initializeNVML() (cleanupFunc func(), err error) {
 	// Idempotent: the forced-exit path in run() may call cleanup concurrently
 	// with the deferred cleanup on the main path; NVML must only be shut down
 	// once.
-	var once sync.Once
-	cleanupFunc = func() {
-		once.Do(func() {
-			log.Println("INFO: Shutting down NVML...")
-			ret := nvml.Shutdown()
-			if ret != nvml.SUCCESS {
-				log.Printf("ERROR: Unable to shutdown NVML cleanly: %v", nvml.ErrorString(ret))
-			} else {
-				log.Println("INFO: NVML Shutdown complete.")
-			}
-		})
-	}
+	cleanupFunc = sync.OnceFunc(func() {
+		log.Println("INFO: Shutting down NVML...")
+		ret := nvml.Shutdown()
+		if ret != nvml.SUCCESS {
+			log.Printf("ERROR: Unable to shutdown NVML cleanly: %v", nvml.ErrorString(ret))
+		} else {
+			log.Println("INFO: NVML Shutdown complete.")
+		}
+	})
 
 	log.Println("INFO: NVML initialized successfully.")
 	return cleanupFunc, nil
@@ -1790,14 +1779,7 @@ func (s *daemonState) killGPUProcesses(device nvml.Device, deviceIdx int) {
 	graphicsProcesses, ret := nvml.DeviceGetGraphicsRunningProcesses(device)
 	if ret == nvml.SUCCESS {
 		for _, proc := range graphicsProcesses {
-			alreadyAdded := false
-			for _, pid := range pidsToKill {
-				if pid == proc.Pid {
-					alreadyAdded = true
-					break
-				}
-			}
-			if !alreadyAdded {
+			if !slices.Contains(pidsToKill, proc.Pid) {
 				pidsToKill = append(pidsToKill, proc.Pid)
 				dedupedLog.logf("CRITICAL: Found graphics process PID %d on GPU %d", proc.Pid, deviceIdx)
 			}
