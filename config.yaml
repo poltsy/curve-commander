@@ -4,14 +4,14 @@ update-ms: 1500
 sensor-samples: 3
 
 # shared temperature source; any fan's source: can be a bare address:
-# gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /absolute/path/to/hwmon
+# gpu:<uuid> | <hwmon-name>[@<device>]:tempN_input
 sources:
    cpu:
      hwmon: k10temp     # device name: contents of /sys/class/hwmon/hwmon*/name
      file: temp1_input  # temperature file in that device's dir
      smoothing: median  # mean or median (default median)
-     power: /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj
-#                       # energy counter for min-hold-w
+     power: powercap:intel-rapl:0
+#                       # powercap domain address (--list-powercap) for min-hold-w
 
 # Named curves: the temp→% SHAPE only. Can be referenced by any entry in
 # the fans: section below.

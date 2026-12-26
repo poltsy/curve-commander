@@ -1,11 +1,19 @@
+# System-mode daemon unit: installed by service_install.sh --system. The
+# daemon runs unprivileged as the curve-commander user; every NVML/hwmon
+# read and write goes through the root agent (curve-commander-agent.service).
+# The critical-temp "kill GPU processes" feature is off by default and would
+# not be able to signal other users' processes from this unit anyway.
 [Unit]
 Description=CurveCommander - fan speed manager (GPU + motherboard)
+After=curve-commander-agent.service
+Requires=curve-commander-agent.service
 # Give up after 3 quick failures
 StartLimitIntervalSec=120
 StartLimitBurst=3
 
 [Service]
 Type=simple
+User=curve-commander
 ExecStart=/usr/local/bin/curve-commander
 WorkingDirectory=/etc/curve-commander
 StandardOutput=journal

@@ -81,7 +81,7 @@ func TestRenderScrollKeepsSelectedVisible(t *testing.T) {
 }
 
 func TestDeviceHeaderSelectionActsOnWholeGroup(t *testing.T) {
-	dir := t.TempDir()
+	dir := useFakeHwmonRoot(t)
 	for _, dev := range []struct{ dir, name string }{{"hwmon0", "dev_a"}, {"hwmon1", "dev_b"}} {
 		sub := filepath.Join(dir, dev.dir)
 		if err := os.Mkdir(sub, 0o755); err != nil {
@@ -97,7 +97,7 @@ func TestDeviceHeaderSelectionActsOnWholeGroup(t *testing.T) {
 			}
 		}
 	}
-	rows := withDeviceHeaders(buildHwmonTestRows(dir))
+	rows := withDeviceHeaders(buildHwmonTestRows())
 	if len(rows) != 6 {
 		t.Fatalf("rows = %d, want 6 (2 headers + 4 channels)", len(rows))
 	}
@@ -152,7 +152,7 @@ func TestDeviceHeaderSelectionActsOnWholeGroup(t *testing.T) {
 }
 
 func TestHwmonTestRows_FakeTree(t *testing.T) {
-	dir := t.TempDir()
+	dir := useFakeHwmonRoot(t)
 	sub := filepath.Join(dir, "hwmon0")
 	if err := os.Mkdir(sub, 0o755); err != nil {
 		t.Fatal(err)
@@ -169,7 +169,7 @@ func TestHwmonTestRows_FakeTree(t *testing.T) {
 	write("pwm2_enable", "1")   // already manual at startup
 	write("fan1_input", "1200\n")
 
-	rows := buildHwmonTestRows(dir)
+	rows := buildHwmonTestRows()
 	if len(rows) != 2 {
 		t.Fatalf("buildHwmonTestRows = %d rows, want 2 (one per pwmN)", len(rows))
 	}

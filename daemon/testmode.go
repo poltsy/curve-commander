@@ -5,12 +5,10 @@ import (
 	"io"
 	"log"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"golang.org/x/term"
 )
 
@@ -74,9 +72,9 @@ type testRow struct {
 
 // buildTestRows returns the TUI's selectable rows: one selectable device
 // header per group plus one row per controllable fan channel
-func buildTestRows(hwmonClass string, gpuDeviceCount int) []testRow {
+func buildTestRows(gpuDeviceCount int) []testRow {
 	var rows []testRow
-	rows = append(rows, buildHwmonTestRows(hwmonClass)...)
+	rows = append(rows, buildHwmonTestRows()...)
 	if gpuDeviceCount > 0 {
 		rows = append(rows, buildGPUTestRows(gpuDeviceCount)...)
 	}
@@ -100,38 +98,36 @@ func withDeviceHeaders(rows []testRow) []testRow {
 }
 
 // buildHwmonTestRows returns one row per pwmN channel of every named pwm-
-// controlled hwmon device under classPath. channelCount is not part of
-// pwmFanDevice; the row count comes from the channels themselves.
-func buildHwmonTestRows(classPath string) []testRow {
+// controlled hwmon device. channelCount is not part of pwmFanDevice; the row
+// count comes from the channels themselves.
+func buildHwmonTestRows() []testRow {
 	var rows []testRow
-	for _, dev := range findHwmonPWMDevices(classPath) {
-		dir := filepath.Join(classPath, dev.Dir)
+	for _, dev := range findHwmonPWMDevices() {
 		name := dev.Name
-		// A FanConfig has the sysfs write path (enable flip, 0-255
-		// scaling, startup-enable memo) so the TUI reuses the daemon's
-		// own write logic instead of duplicating it.
+		// A FanConfig has the write logic (enable flip, 0-255 scaling,
+		// startup-enable memo) so the TUI reuses the daemon's own write
+		// logic instead of duplicating it.
 		fc := FanConfig{
 			Hwmon:         &name,
 			Channels:      dev.Channels,
 			channelCount:  len(dev.Channels),
-			sysfsDir:      dir,
+			hwmonDir:      dev.Dir,
 			pwmEnableMemo: make([]int, len(dev.Channels)),
 			pwmManualSet:  make([]bool, len(dev.Channels)),
 		}
 		for c := range fc.pwmEnableMemo {
 			fc.pwmEnableMemo[c] = -1
-			if v, err := readIntFile(filepath.Join(dir, fmt.Sprintf("pwm%d_enable", fc.pwmFileN(c)))); err == nil {
+			if v, err := agentInt("hwmon-pwm-enable", fc.hwmonDir, strconv.Itoa(fc.pwmFileN(c))); err == nil {
 				fc.pwmEnableMemo[c] = v
 			}
 		}
 		for dim, c := range dev.Channels {
-			pwmPath := filepath.Join(dir, fmt.Sprintf("pwm%d", c))
-			fanPath := filepath.Join(dir, fmt.Sprintf("fan%d_input", c))
+			dir := dev.Dir
 			rows = append(rows, testRow{
 				group: dev.Name + ":",
 				ch:    fmt.Sprintf("pwm%d", c),
 				read: func() int {
-					v, err := readIntFile(pwmPath)
+					v, err := agentInt("hwmon-pwm", dir, strconv.Itoa(c))
 					if err != nil {
 						return -1
 					}
@@ -143,7 +139,7 @@ func buildHwmonTestRows(classPath string) []testRow {
 				// state the pwmN↔fanN mapping; on boards where they differ
 				// this shows the wrong fan's rpm until we read it off sysfs properly.
 				tach: func() string {
-					if v, err := readIntFile(fanPath); err == nil {
+					if v, err := agentInt("hwmon-fan", dir, strconv.Itoa(c)); err == nil {
 						return strconv.Itoa(v)
 					}
 					return ""
@@ -157,46 +153,41 @@ func buildHwmonTestRows(classPath string) []testRow {
 }
 
 // buildGPUTestRows returns one row per controllable fan of the first
-// gpuDeviceCount NVML devices. NVML fan speed is a percentage, not RPM, on
-// GeForce-class cards, so there is no tachometer readout here.
+// gpuDeviceCount GPUs the agent reports. NVML fan speed is a percentage, not
+// RPM, on GeForce-class cards, so there is no tachometer readout here.
 func buildGPUTestRows(gpuDeviceCount int) []testRow {
 	var rows []testRow
-	for i := 0; i < gpuDeviceCount; i++ {
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			continue
-		}
-		name, ret := nvml.DeviceGetName(device)
-		if ret != nvml.SUCCESS {
-			name = nvml.ErrorString(ret)
-		}
-		fanCount, ret := nvml.DeviceGetNumFans(device)
-		if ret != nvml.SUCCESS {
+	for i := range gpuDeviceCount {
+		_, name, fanCount, _, _, _, err := gpuIdentity(i)
+		if err != nil || fanCount <= 0 {
 			continue
 		}
 		group := fmt.Sprintf("GPU %d (%s):", i, name)
-		for f := 0; f < fanCount; f++ {
+		for f := range fanCount {
 			rows = append(rows, testRow{
 				group: group,
 				ch:    fmt.Sprintf("fan%d", f),
 				read: func() int {
-					if v, ret := nvml.DeviceGetFanSpeed_v2(device, f); ret == nvml.SUCCESS {
-						return int(v)
+					v, err := agent.do("gpu-fan-speed", strconv.Itoa(i), strconv.Itoa(f))
+					if err != nil {
+						return -1
 					}
-					return -1
+					n, err := strconv.Atoi(v)
+					if err != nil {
+						return -1
+					}
+					return n
 				},
 				// NVML fan speed is a percentage, not RPM: no tach column.
 				set: func(pct int) error {
-					if setFanSpeed(device, i, f, pct) {
+					if setFanSpeed(i, f, pct) {
 						return nil
 					}
 					return fmt.Errorf("driver rejected manual control")
 				},
 				release: func() error {
-					if ret := nvml.DeviceSetFanControlPolicy(device, f, nvml.FAN_POLICY_TEMPERATURE_CONTINOUS_SW); ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
-						return fmt.Errorf("%s", nvml.ErrorString(ret))
-					}
-					return nil
+					_, err := agent.do("release-gpu-fan", strconv.Itoa(i), strconv.Itoa(f))
+					return err
 				},
 			})
 		}
@@ -391,7 +382,7 @@ func (s *testModeState) render() {
 		}
 		body = append(body, fmt.Sprintf("%s%-6s %4s  %-6s%4s  %6s", marker, row.ch, speed, mode, cmd, tach))
 	}
-	// Scroll window: height 0 (no TTY) draws every line, as before.
+	// Scroll window: height 0 (no TTY) draws every line.
 	scrollHint := ""
 	if s.height > 0 {
 		const chrome = 5 // title, help, blank, blank, footer
@@ -441,13 +432,12 @@ func runTestMode() int {
 	log.SetOutput(io.Discard)
 
 	gpuDeviceCount := 0
-	if ret := nvml.Init(); ret == nvml.SUCCESS {
-		defer nvml.Shutdown()
-		if count, ret := nvml.DeviceGetCount(); ret == nvml.SUCCESS {
+	if countText, err := agent.do("list-gpus"); err == nil {
+		if count, err := strconv.Atoi(countText); err == nil {
 			gpuDeviceCount = count
 		}
 	}
-	rows := buildTestRows("/sys/class/hwmon", gpuDeviceCount)
+	rows := buildTestRows(gpuDeviceCount)
 	if len(rows) == 0 {
 		fmt.Fprintln(os.Stderr, "FATAL: no controllable fans found (no pwm hwmon devices, no NVML fans).")
 		return 1

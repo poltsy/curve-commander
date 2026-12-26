@@ -1,6 +1,6 @@
 # CurveCommander
 
-A lightweight Linux utility for monitoring hardware temperatures and controlling fan speeds: NVIDIA GPUs via NVML, plus any hwmon sensor/PWM channel (e.g. a motherboard fan header) via sysfs.
+A lightweight Linux utility for monitoring hardware temperatures and controlling fan speeds: NVIDIA GPUs via NVML, plus any hwmon sensor/PWM channel via sysfs.
 
 **Contents**
 
@@ -11,6 +11,7 @@ A lightweight Linux utility for monitoring hardware temperatures and controlling
   - [Fields](#fields)
   - [Listing GPUs (`--list-gpus`)](#listing-gpus---list-gpus)
   - [Listing hwmon devices (`--list-hwmon`)](#listing-hwmon-devices---list-hwmon)
+  - [Listing powercap domains (`--list-powercap`)](#listing-powercap-domains---list-powercap)
   - [Auditioning fan sound (`--test-mode`)](#auditioning-fan-sound---test-mode)
 
 ## Requirements
@@ -25,7 +26,7 @@ A lightweight Linux utility for monitoring hardware temperatures and controlling
 - **Go 1.22 or newer**: install via your distribution's package management:
 
   ```bash
-  # Debian/Ubuntu
+  # Debian 13 / Ubuntu 24.04 LTS or newer
   sudo apt install golang-go
 
   # Fedora
@@ -50,8 +51,11 @@ The first build downloads the two module dependencies, `github.com/NVIDIA/go-nvm
 
 ### Building
 
+Two binaries
+
 ```bash
-go build -o curve-commander
+go build -o curve-commander-agent ./agent   # root: the only thing touching hardware
+go build -o curve-commander ./daemon        # everything else, unprivileged
 ```
 
 ## Installation
@@ -62,9 +66,12 @@ go build -o curve-commander
 sudo ./service_install.sh
 ```
 
-The installer builds the binary (if needed), installs it, and generates the config if one does not exist.
+The installer builds both binaries (when needed), installs the root agent and the daemon, and generates the config if one does not exist. The daemon runs unprivileged.
 
-The service is deliberately _not_ started after installing the config template: review and edit it before starting the service, or just re-run the installer once the config is tuned.
+- `default`: installs the daemon to run as a user-level systemd service for the invoking user (`$SUDO_USER`); prompts to enable lingering so it survives logout.
+- `--user NAME`: supply the user name to install for
+- `--system`: installs the daemon to run as a dedicated system user `curve-commander` via the system unit.
+- `--uninstall`: stop services, remove units, remove daemon binaries.
 
 ### Uninstalling
 
@@ -72,32 +79,41 @@ The service is deliberately _not_ started after installing the config template: 
 sudo ./service_install.sh --uninstall
 ```
 
-Stops and removes the service, the unit and the binary files.
+Stops and removes the installed units (agent and whichever daemon mode is present) and both binaries.
 
 **Config files are never removed!** delete manually when you want it gone.
 
 ### Manual installation
 
-| File         | Location                                         |
-| ------------ | ------------------------------------------------ |
-| Binary       | `/usr/local/bin/curve-commander`              |
-| Config       | `/etc/curve-commander/config.yaml`            |
-| systemd unit | `/etc/systemd/system/curve-commander.service` |
+| File                 | Location                                              |
+| -------------------- | ----------------------------------------------------- |
+| Agent binary         | `/usr/local/bin/curve-commander-agent`                |
+| Daemon binary        | `/usr/local/bin/curve-commander`                      |
+| Config (system)      | `/etc/curve-commander/config.yaml`                    |
+| Config (user)        | `~/.config/curve-commander/config.yaml`               |
+| Agent unit           | `/etc/systemd/system/curve-commander-agent.service`   |
+| Daemon unit (system) | `/etc/systemd/system/curve-commander.service`         |
+| Daemon unit (user)   | `~/.config/systemd/user/curve-commander-user.service` |
 
-1. **Build the binary:**
+1. **Build both binaries:**
    ```bash
-   go build -o curve-commander
+   go build -o curve-commander-agent ./agent
+   go build -o curve-commander ./daemon
    ```
-2. **Install the binary:**
+2. **Install the binaries:**
    ```bash
+   sudo install -Dm755 curve-commander-agent /usr/local/bin/curve-commander-agent
    sudo install -Dm755 curve-commander /usr/local/bin/curve-commander
    ```
-3. **Generate the config file:** see [Configuration](#configuration) for the available fields:
+3. **Generate the config file:**
    ```bash
+   sudo install -m644 curve-commander-agent.service /etc/systemd/system/curve-commander-agent.service
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now curve-commander-agent.service
    sudo mkdir -p /etc/curve-commander
    sudo curve-commander --write-config > /etc/curve-commander/config.yaml
    ```
-4. **Install the systemd unit:**
+4. **Install the daemon unit**:
    ```bash
    sudo install -m644 curve-commander.service /etc/systemd/system/curve-commander.service
    ```
@@ -146,6 +162,7 @@ gpus:
 fans:
   - gpu:
   - hwmon:
+    name:
     channels: []
     source:
     curve-ref:
@@ -183,8 +200,9 @@ fans:
 
 #### Top-level collections (`sources` and `curves`)
 
-- **`sources:`** (optional): named temperature sources (hwmon files, energy counters) with per-source smoothing; a fan's `source:` can also be a bare address string, so this section is only needed for nicknames, smoothing overrides or power counters.
+- **`sources:`** (optional): named temperature sources (hwmon files, powercap counters) with per-source smoothing; a fan's `source:` can also be a bare address string, so this section is only needed for nicknames, smoothing overrides or power counters.
     - **`name:`** (required): name of the shared source
+    - **`power:`** (string, optional): a `powercap:<domain>` address (see `--list-powercap`) naming the energy counter this source's power comes from; required for `min-hold-w:` on an hwmon source.
 - **`curves:`** (optional): named temp→% curve graphs shared by many fans.
     - **`name:`** (required): name of the shared curve-ref
 #### Each `gpus:` entry
@@ -192,7 +210,7 @@ fans:
 - **`gpus:`** (optional): **card-level actions only** (critical-temp, kill-processes, limit-power).
 - **`- uuid:`** (string, required): The NVML UUID (see `--list-gpus`). Must be non-empty and unique within the config. Only GPUs whose UUID matches an entry are managed.
 - **`critical-temp:`** (int, optional, default 88): Temperature at which fans are set to 100 %. Values ≤ 0 fall back to the default. When the driver exposes hardware thermal thresholds via NVML, `critical-temp` is clamped to stay below the shutdown threshold, and a warning is logged if it is at or above the slowdown threshold.
-- **`kill-processes:`** (bool, optional, default false): When a GPU reaches `critical-temp`, terminate all compute and graphics processes using it. Off by default. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. **Note: killing processes can take down a desktop session.**
+- **`kill-processes:`** (bool, optional, default false): When a GPU reaches `critical-temp`, terminate all compute and graphics processes using it. Off by default. When enabled, processes get SIGTERM first, escalating to SIGKILL if they survive a 10-second grace period. **Note: killing processes can take down a desktop session.** Only processes the daemon's user may signal are killed: in `--system` mode the daemon runs unprivileged, so processes owned by other users survive (each failed signal is logged).
 - **`limit-power:`** (int, optional): Maximum power draw for this card in **watts**. Values outside the device's supported range are clamped automatically. Omit or set to 0 to leave at default. Negative values are rejected. Power limits are applied once at startup and persist in the driver until the next reboot or driver reload: they are **not** reverted when the service stops or restarts.
 
 #### Each `fans:` entry
@@ -200,9 +218,10 @@ fans:
 - **`fans:`** the fan list: one uniform item type, exactly one of `gpu:` / `hwmon:` saying which physical fan(s) it drives.
 - **`- gpu:`** (string): The NVML UUID of the card whose fans this item drives; drives all fans on the card by default. Mutually exclusive with `hwmon:`.
 - **`- hwmon:`** (string): The hwmon device name (see `--list-hwmon` or `/sys/class/hwmon/*/name`) whose `pwmN` channels this item drives. Mutually exclusive with `gpu:`.
+- **`name:`** (string, optional): Label for this fan entry, used in log to identify the fan by name (`sys-fan channel 1: ...`) instead of positionally (`fans[0] channel 1: ...`).
 - **`channels:`** (list of int, optional): Which physical channels to drive. GPU items take NVML fan indices (default: all fans on the card); hwmon items take 1-based pwmN file numbers (required; channel N drives `pwmN`, matching sysfs).
 - **`inputs:`** (list, optional): Mix several temperature sources into one fan: each input has its own `source:` and its own curve keys (`curve:`, `gamma:`, `temperature-ranges:` or `curve-ref:`), plus its own `floor-temperature:` and `min-hold-w:`. Each input turns its source's temperature into a percentage through its own curve; the fan runs at the **highest percentage any input demands**, the common case being case fans reacting to whichever of CPU or GPU is hotter, each source with its own idea of what counts as hot. With `inputs:` present, the entry's flat `source:` / `curve-ref:` / `temperature-ranges:` / `curve:` / `gamma:` / `floor-temperature:` / `min-hold-w:` keys are a validation error: they belong on the inputs. The fan-level `min-hold-s:`, `min-fan-speed:`, `fan-offset:` and `channels:` still apply to the whole fan. The flat form (no `inputs:`) remains exactly as documented above.
-- **`- source:`** (string, optional): The temperature this fan reacts to: a name from `sources:`, or a bare address `gpu:<uuid>`, `<hwmon-name>[@<device>]:<filename>` or `/absolute/path`. GPU items default to the card's own temperature.
+- **`- source:`** (string, optional): The temperature this fan reacts to: a name from `sources:`, or a bare address `gpu:<uuid>` or `<hwmon-name>[@<device>]:tempN_input`. GPU items default to the card's own temperature.
 - **`curve-ref:`** (string, optional): Name a graph from `curves:` to use as this fan's temp→% shape. Mutually exclusive with inline curve keys.
 - **`curve:`** (string, optional, default step): How fan speed maps across the ranges: `step` (constant per range, `hysteresis` applies), `ramp` (straight lines between the control points), `scurve` (smoothstep S-curve per segment: slower near each control point, fastest mid-segment) or `gcurve` (power curve `frac^gamma` per segment, see `gamma`). In the eased modes each range is a control point at its `max`: the curve passes exactly through (max, fan), flat below the first and above the last point. In `step`, fan is instead the constant speed for the whole band below `max`. Anything but `step` makes speed a pure function of temperature => `hysteresis` unused. Unknown values are rejected.
 - **`gamma:`** (float, optional, default 2): `gcurve` exponent only: < 1 front-loads speed (fans respond early, then ease off), > 1 back-loads it (quiet until near the top). Ignored unless `curve: gcurve`.
@@ -210,7 +229,7 @@ fans:
 - **`fan-offset:`** (list of int, optional): Per-fan-control percentage offsets, applied to speed after curve evaluation. Can be negative. Results are clamped to 0–100. Missing entries default to 0, extra entries give a warning.
 - **`floor-temperature:`** (int, optional, default 0): Lowest temperature the daemon manages. Below it, fan control is set to auto (driver/firmware policy), and the daemon only watches the temperature; ranges are only consulted at or above the floor. Every range's `max` must therefore exceed the floor: a floor at or above the first range's `max` is rejected at validation. A floor at or above a matching `gpus:` entry's `critical-temp` is likewise rejected. Negative values are set to 0. At the default 0 the feature is disabled.
 - **`min-hold-s:`** (int, optional): Minimum time in **seconds** a raised fan speed is held before it is allowed to drop. Speed increases always apply immediately; decreases are suppressed until at least this long has passed since the last increase. Each increase resets the window, preventing flapping inside the window. Negative values are set to 0.
-- **`min-hold-w:`** (int, optional): Minimum power drop in **watts**, before a fan speed decrease is allowed. Complements `min-hold-s`: with stable power the raised speed is held indefinitely, suppressing sawtooth pattern. The sign is ignored: a negative value is treated as its magnitude. Validation error unless the fan's source supplies power (gpu: sources do, via NVML; sysfs sources only with a `power:` address in `sources:`).
+- **`min-hold-w:`** (int, optional): Minimum power drop in **watts**, before a fan speed decrease is allowed. Complements `min-hold-s`: with stable power the raised speed is held indefinitely, suppressing sawtooth pattern. The sign is ignored: a negative value is treated as its magnitude. Validation error unless the fan's source supplies power (gpu: sources do, via NVML; hwmon sources only with a `power:` address in `sources:`).
 
 #### Each `temperature-ranges:` entry
 
@@ -260,7 +279,7 @@ sources:
      hwmon: k10temp
      file: temp1_input
      smoothing: median
-     power: /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj
+     power: powercap:intel-rapl:0
 
 curves:
   shared:
@@ -357,7 +376,15 @@ Prints each GPU's device index, name, UUID, fan count, current temperature, cumu
 curve-commander --list-hwmon
 ```
 
-Prints every device under `/sys/class/hwmon` exposing pwm channels or `tempN_input` file. Devices without a name file are listed as `<unnamed>`, and can only be addressed by absolute path. When a device has one, its `device:` line shows the bus address: that is the `<device>` discriminator when several chips share a name.
+Prints every device under `/sys/class/hwmon` exposing pwm channels or `tempN_input` file. Devices are addressed by their `name` file; every in-tree driver has one, but an out-of-tree driver without a `name` file shows up as `<unnamed>` and cannot be addressed from a config (fix the driver to publish a name). When a device has one, its `device:` line shows the bus address: that is the `<device>` discriminator when several chips share a name.
+
+### Listing powercap domains (`--list-powercap`)
+
+```
+curve-commander --list-powercap
+```
+
+Prints every domain under `/sys/class/powercap` (RAPL and friends) as a `powercap:<domain>` address, then exits: these are the addresses a source's `power:` field takes to feed `min-hold-w:` from an energy counter.
 
 ### Auditioning fan sound (`--test-mode`)
 

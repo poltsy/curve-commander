@@ -8,7 +8,6 @@ import (
 	"math"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,7 +16,6 @@ import (
 	"text/template"
 	"time"
 
-	"github.com/NVIDIA/go-nvml/pkg/nvml"
 	"gopkg.in/yaml.v3"
 )
 
@@ -43,7 +41,7 @@ type Config struct {
 	// by many fans. Resolved into the referencing fan at validation time.
 	Curves map[string]CurveGraph `yaml:"curves"`
 	// GPUs has card-level actions only (critical-temp, kill-processes,
-	// limit-power). Curve keys under gpus: are a validation error.
+	// limit-power).
 	GPUs []CardAction `yaml:"gpus"`
 	// Fans is the flat fan list: either gpu: or hwmon: which physical fan(s) it drives.
 	Fans []FanConfig `yaml:"fans"`
@@ -75,31 +73,6 @@ type CardAction struct {
 	PowerLimitW int `yaml:"limit-power"`
 }
 
-// curveKeysUnderGpus are rejected
-var curveKeysUnderGpus = map[string]bool{
-	"temperature-ranges": true, "curve": true, "gamma": true, "curve-ref": true,
-	"min-fan-speed": true, "fan-offset": true, "floor-temperature": true,
-	"min-hold-s": true, "min-hold-w": true,
-}
-
-// UnmarshalYAML rejects the curve keys
-func (c *CardAction) UnmarshalYAML(value *yaml.Node) error {
-	type cardAction CardAction // shadow type: no method set, no recursion
-	var raw cardAction
-	if err := value.Decode(&raw); err != nil {
-		return err
-	}
-	if value.Kind == yaml.MappingNode {
-		for i := 0; i < len(value.Content); i += 2 {
-			if key := value.Content[i].Value; curveKeysUnderGpus[key] {
-				return fmt.Errorf("gpus: does not accept %q: curve and fan-speed keys belong to fans:)", key)
-			}
-		}
-	}
-	*c = CardAction(raw)
-	return nil
-}
-
 // CurveGraph is a named temp→% shape: the temperature ranges plus the curve
 // mode and gamma. Referenced by fans via curve-ref; resolved into the fan at
 // validation time
@@ -121,7 +94,7 @@ type CurveGraph struct {
 // so after validation Inputs is the only place these live.
 type fanInput struct {
 	// Source is a name from sources: or a bare address string:
-	// gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /absolute/path/to/hwmon/temp/file
+	// gpu:<uuid> | <hwmon-name>[@<device>]:tempN_input
 	Source string `yaml:"source"`
 	// CurveRef names a graph in curves: resolved into the inline curve keys
 	// at validation time. Mutually exclusive with inline curve keys.
@@ -211,6 +184,10 @@ type FanConfig struct {
 	// Hwmon is the hwmon device name (e.g. it8686_80060607) whose pwmN
 	// channels this item drives; nil for GPU items.
 	Hwmon *string `yaml:"hwmon"`
+	// Name is an optional human label for the logs: when set, log lines
+	// identifying this item say <name> instead of the positional fans[i]
+	// tag. Purely cosmetic: duplicates and empties are fine.
+	Name string `yaml:"name"`
 	// Channels selects the physical channels: NVML fan indices on GPU items
 	// (nil = all fans on the card; NVML indices are 0-based), 1-based pwmN
 	// file numbers on hwmon items. required; channel N drives pwmN, matching
@@ -245,8 +222,10 @@ type FanConfig struct {
 	hwIdx        int  `yaml:"-"`
 	channelCount int  `yaml:"-"`
 	disabled     bool `yaml:"-"`
-	// sysfsDir is the resolved hwmon directory for hwmon items; "" otherwise.
-	sysfsDir string `yaml:"-"`
+	// hwmonDir is the resolved hwmon device directory base name (hwmonN) for
+	// hwmon items; "" otherwise. The agent turns it plus a channel number into
+	// the sysfs path; the daemon never builds one.
+	hwmonDir string `yaml:"-"`
 	// pwmEnableMemo tracks the sysfs manual-mode bookkeeping per channel: the
 	// value read from pwmN_enable before the first write (so shutdown can
 	// restore it) and whether enable=1 has been written yet. Index-aligned
@@ -260,8 +239,7 @@ type sourceKind int
 
 const (
 	sourceGPU   sourceKind = iota // NVML board temperature, keyed by UUID
-	sourceHwmon                   // <hwmon-name>[@<device>]:<filename> under /sys/class/hwmon
-	sourcePath                    // absolute sysfs path
+	sourceHwmon                   // <hwmon-name>[@<device>]:tempN_input under /sys/class/hwmon
 )
 
 const (
@@ -270,15 +248,14 @@ const (
 )
 
 // SourceSpec addresses one temperature source. The YAML form is either a
-// scalar address string: gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /abs/path
+// scalar address string: gpu:<uuid> | <hwmon-name>[@<device>]:tempN_input
 // or a map with hwmon/file/smoothing/power, smoothing applies to the per-source
-// sample combine, power names an optional cumulative energy-counter file for min-hold-w
+// sample combine, power names an optional powercap:<domain> address for min-hold-w
 type SourceSpec struct {
 	Kind      sourceKind `yaml:"-"`
 	GPUUUID   string     `yaml:"-"`
 	Hwmon     string     `yaml:"-"`
 	File      string     `yaml:"-"`
-	Path      string     `yaml:"-"`
 	Smoothing string     `yaml:"smoothing"`
 	Power     string     `yaml:"power"`
 }
@@ -288,10 +265,8 @@ func (s SourceSpec) describe() string {
 	switch s.Kind {
 	case sourceGPU:
 		return "gpu:" + s.GPUUUID
-	case sourceHwmon:
-		return s.Hwmon + ":" + s.File
 	default:
-		return s.Path
+		return s.Hwmon + ":" + s.File
 	}
 }
 
@@ -329,7 +304,7 @@ func (s SourceSpec) suppliesPower() bool {
 }
 
 // parseSourceAddress parses a bare source address:
-// gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /absolute/path
+// gpu:<uuid> | <hwmon-name>[@<device>]:tempN_input
 // unqualified bare filename has no context to resolve against and is rejected
 // the optional @<device> discriminator picks one instance when several hwmon
 // chips share the same name
@@ -342,8 +317,11 @@ func parseSourceAddress(ref string) (SourceSpec, error) {
 		}
 		return SourceSpec{Kind: sourceGPU, GPUUUID: uuid}, nil
 	}
-	if strings.HasPrefix(ref, "/") {
-		return SourceSpec{Kind: sourcePath, Path: ref}, nil
+	if strings.HasPrefix(ref, "powercap:") {
+		return SourceSpec{}, fmt.Errorf("powercap: addresses belong in a power: field, not a temperature source (%q)", ref)
+	}
+	if strings.Contains(ref, "/") {
+		return SourceSpec{}, fmt.Errorf("cannot resolve %q: absolute paths are gone; use gpu:<uuid> or <hwmon-name>[@<device>]:tempN_input", ref)
 	}
 	parts := strings.Split(ref, ":")
 	if len(parts) == 2 || (len(parts) == 3 && parts[1] != "") {
@@ -356,55 +334,81 @@ func parseSourceAddress(ref string) (SourceSpec, error) {
 			return SourceSpec{Kind: sourceHwmon, Hwmon: key, File: file}, nil
 		}
 	}
-	return SourceSpec{}, fmt.Errorf("cannot resolve %q: expected gpu:<uuid>, <hwmon-name>[@<device>]:<filename>, or /absolute/path", ref)
+	return SourceSpec{}, fmt.Errorf("cannot resolve %q: expected gpu:<uuid> or <hwmon-name>[@<device>]:tempN_input", ref)
 }
 
-// readIntFile reads one sysfs integer file, the unit every hwmon attribute uses for temperatures (milli-°C).
-func readIntFile(path string) (int, error) {
-	data, err := os.ReadFile(path)
+// tempInputN parses a hwmon temperature file name (temp1_input) into its
+// input number: the agent's hwmon-temp op takes the number, never a file name.
+func tempInputN(file string) (int, bool) {
+	rest, ok := strings.CutPrefix(file, "temp")
+	if !ok {
+		return 0, false
+	}
+	num, ok := strings.CutSuffix(rest, "_input")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(num)
+	if err != nil || n < 1 {
+		return 0, false
+	}
+	return n, true
+}
+
+// agentInt runs one agent op and parses its integer answer: every hwmon and
+// powercap numeric read has that shape.
+func agentInt(op string, args ...string) (int, error) {
+	text, err := agent.do(op, args...)
 	if err != nil {
 		return 0, err
 	}
-	text := strings.TrimSpace(string(data))
-	value, err := strconv.Atoi(text)
+	value, err := strconv.Atoi(strings.TrimSpace(text))
 	if err != nil {
-		return 0, fmt.Errorf("%s: %q is not an integer: %w", path, text, err)
+		return 0, fmt.Errorf("%s %s: %q is not an integer: %w", op, strings.Join(args, " "), text, err)
 	}
 	return value, nil
 }
 
-// resolveHwmonDirs maps hwmon device names to their sysfs location by /sys/class/hwmon/hwmon*/name
-// Duplicate name resolves to the first directory, and is warned about only when the config references
-// that name. Each named device whose sysfs dir has a device symlink also gets a "name@device" key,
-// identifying same-name instances by bus address. classPath is a parameter so tests can point at a fake tree.
-func resolveHwmonDirs(classPath string, used map[string]bool) (map[string]string, error) {
-	paths, err := filepath.Glob(filepath.Join(classPath, "hwmon*", "name"))
+// resolveHwmonDirs maps hwmon device names to their sysfs location using the
+// agent's /sys/class/hwmon scan. Duplicate name resolves to the first directory,
+// and is warned about only when the config references that name. Each named
+// device whose sysfs dir has a device symlink also gets a "name@device" key,
+// identifying same-name instances by bus address.
+func resolveHwmonDirs(used map[string]bool) (map[string]string, error) {
+	payload, err := agent.do("scan-hwmon")
 	if err != nil {
-		return nil, err
+		// A missing or unreadable class path is not fatal: the scan simply found no devices
+		dedupedLog.logf("WARN: agent hwmon scan failed: %v", err)
+		return make(map[string]string), nil
 	}
-	dirs := make(map[string]string, len(paths))
-	for _, path := range paths {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			dedupedLog.logf("WARN: unable to read %s: %v", path, err)
+	dirs := make(map[string]string)
+	for _, devText := range strings.Split(payload, ";") {
+		if devText == "" {
 			continue
 		}
-		name := strings.TrimSpace(string(data))
+		// Tab-separated fields: the device field can be a PCI ID with colons.
+		fields := strings.Split(devText, "\t")
+		if len(fields) != 6 {
+			dedupedLog.logf("WARN: malformed scan-hwmon entry %q; skipping.", devText)
+			continue
+		}
+		name, dev := fields[1], fields[2]
 		if name == "" {
 			continue
 		}
-		if target, err := os.Readlink(filepath.Join(filepath.Dir(path), "device")); err == nil {
-			if dev := filepath.Base(target); dev != "" && dev != "." {
-				dirs[name+"@"+dev] = filepath.Dir(path)
-			}
+		// The map value is the device's directory base name (hwmonN): the
+		// agent turns it plus a channel number into the sysfs path.
+		dir := fields[0]
+		if dev != "" && dev != "." {
+			dirs[name+"@"+dev] = dir
 		}
 		if _, dup := dirs[name]; dup {
 			if used[name] {
-				dedupedLog.logf("WARN: duplicate hwmon name %q (%s); use <name>@<device>.", name, path)
+				dedupedLog.logf("WARN: duplicate hwmon name %q (%s); use <name>@<device>.", name, dir)
 			}
 			continue
 		}
-		dirs[name] = filepath.Dir(path)
+		dirs[name] = dir
 	}
 	return dirs, nil
 }
@@ -435,7 +439,7 @@ func hwmonNamesInConfig(config Config) map[string]bool {
 func sampleReadings(read func() (int, error), samples, windowMs, ceiling int) ([]int, error) {
 	gap := samplingGap(windowMs, samples)
 	kept := make([]int, 0, samples)
-	for n := 0; n < samples; n++ {
+	for n := range samples {
 		if n > 0 {
 			time.Sleep(gap)
 		}
@@ -591,7 +595,7 @@ func easedSpeedForTemperature(temp int, ranges []TemperatureRange, ease func(flo
 	if temp >= ranges[len(ranges)-1].MaxTemperature {
 		return ranges[len(ranges)-1].FanSpeed
 	}
-	for i := 0; i < len(ranges)-1; i++ {
+	for i := range len(ranges) - 1 {
 		lo, hi := ranges[i].MaxTemperature, ranges[i+1].MaxTemperature
 		if temp < hi {
 			frac := ease(float64(temp-lo) / float64(hi-lo))
@@ -674,7 +678,6 @@ func getFanSpeedForTemperature(temp, prevSpeed int, ranges []TemperatureRange) i
 func setupLogging() {
 	log.SetOutput(os.Stderr)
 	log.SetFlags(0)
-	log.Println("INFO: Logging setup complete (journald).")
 }
 
 // maxDedupEntries caps the dedup table so a pathological message source (e.g.
@@ -794,7 +797,7 @@ func validateConfig(config Config) (Config, error) {
 			if ca == nil {
 				continue
 			}
-			iprefix := inputPrefix(fmt.Sprintf("fans[%d]", i), j, len(f.Inputs))
+			iprefix := inputPrefix(f.label(i), j, len(f.Inputs))
 			// Degenerate-but-valid, warned about rather than rejected: step mode
 			// only. There, critical-temp at or below the first range's max makes
 			// later ranges unreachable; in eased modes speed is a pure function of
@@ -832,8 +835,7 @@ func validateCardAction(g *CardAction, idx int) error {
 }
 
 // inputPrefix labels errors from a fan item's inputs: the bare fan prefix for
-// the single-input form (keeping flat-form messages exactly as before), an
-// inputs[%d] suffix when the item mixes several sources.
+// the single-input form, an inputs[%d] suffix when the item mixes several sources.
 func inputPrefix(base string, j, n int) string {
 	if n > 1 {
 		return fmt.Sprintf("%s inputs[%d]", base, j)
@@ -856,24 +858,26 @@ func validateFanItem(config *Config, idx int) error {
 		identity++
 	}
 	if identity != 1 {
-		return fmt.Errorf("fans[%d]: exactly one of gpu:/hwmon: is required", idx)
+		return fmt.Errorf("%s: exactly one of gpu:/hwmon: is required", f.label(idx))
 	}
 	for _, c := range f.Channels {
 		// hwmon channels are 1-based pwmN so the sysfs file numbers match
 		// NVML fan indices on gpu items are 0-based
 		if f.Hwmon != nil && c < 1 {
-			return fmt.Errorf("fans[%d]: hwmon channels are the 1-based pwmN file numbers, must be >= 1 (got %d)", idx, c)
+			return fmt.Errorf("%s: hwmon channels are the 1-based pwmN file numbers, must be >= 1 (got %d)", f.label(idx), c)
 		}
 		if f.Hwmon == nil && c < 0 {
-			return fmt.Errorf("fans[%d]: channels must be >= 0 (got %d)", idx, c)
+			return fmt.Errorf("%s: channels must be >= 0 (got %d)", f.label(idx), c)
 		}
 	}
 
-	prefix := fmt.Sprintf("fans[%d]", idx)
+	// f.label already carries the optional name:, so validation errors
+	// name the fan the user configured.
+	prefix := f.label(idx)
 	if f.Hwmon != nil {
-		prefix = fmt.Sprintf("fans[%d] (hwmon %s)", idx, *f.Hwmon)
+		prefix = fmt.Sprintf("%s (hwmon %s)", prefix, *f.Hwmon)
 	} else {
-		prefix = fmt.Sprintf("fans[%d] (gpu %s)", idx, *f.GPU)
+		prefix = fmt.Sprintf("%s (gpu %s)", prefix, *f.GPU)
 	}
 	// hwmon items have no implicit channel set (a gpu item defaults to all fans
 	// on its card); the pwm channels a header fan drives must be named.
@@ -1086,25 +1090,19 @@ func reconcileCriticalTemp(config *Config, s *daemonState) {
 	forManaged(s.managedByIndex, func(i, j int) {
 		g := &config.GPUs[j]
 
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			log.Printf("WARN: Unable to get handle for GPU %d while reconciling critical-temp: %v", i, nvml.ErrorString(ret))
+		thresholds, err := agent.do("gpu-thresholds", strconv.Itoa(i))
+		if err != nil {
+			log.Printf("WARN: Unable to query thermal thresholds for GPU %d while reconciling critical-temp: %v", i, err)
 			return
 		}
 
 		var worstSlowdown, worstShutdown int
-		if v, retS := nvml.DeviceGetTemperatureThreshold(device, nvml.TEMPERATURE_THRESHOLD_SLOWDOWN); retS == nvml.SUCCESS {
-			log.Printf("INFO: GPU %d (%s) reports slowdown threshold %d°C.", i, g.UUID, v)
-			worstSlowdown = int(v)
-		} else if retS != nvml.ERROR_NOT_SUPPORTED {
-			log.Printf("WARN: Unable to query slowdown threshold for GPU %d: %v", i, nvml.ErrorString(retS))
+		fmt.Sscanf(thresholds, "%d %d", &worstSlowdown, &worstShutdown)
+		if worstSlowdown > 0 {
+			log.Printf("INFO: GPU %d (%s) reports slowdown threshold %d°C.", i, g.UUID, worstSlowdown)
 		}
-
-		if v, retS := nvml.DeviceGetTemperatureThreshold(device, nvml.TEMPERATURE_THRESHOLD_SHUTDOWN); retS == nvml.SUCCESS {
-			log.Printf("INFO: GPU %d (%s) reports shutdown threshold %d°C.", i, g.UUID, v)
-			worstShutdown = int(v)
-		} else if retS != nvml.ERROR_NOT_SUPPORTED {
-			log.Printf("WARN: Unable to query shutdown threshold for GPU %d: %v", i, nvml.ErrorString(retS))
+		if worstShutdown > 0 {
+			log.Printf("INFO: GPU %d (%s) reports shutdown threshold %d°C.", i, g.UUID, worstShutdown)
 		}
 
 		g.ShutdownTemp = worstShutdown
@@ -1141,66 +1139,12 @@ func plausibleTemperature(temp, shutdownThreshold int) (bool, int) {
 }
 
 const (
-	// nvmlInitRetryInterval is how long to wait between attempts to initialize
-	// NVML while the driver is still coming up (early boot, module loading).
-	nvmlInitRetryInterval = 2 * time.Second
-	// nvmlInitTimeout is how long to keep trying before giving up. Probing
-	// NVML directly is the only trustworthy readiness signal.
-	nvmlInitTimeout = 60 * time.Second
+	// agentInitRetryInterval is how long to wait between attempts to reach the
+	// hardware agent while it (and the driver behind it) is still coming up.
+	agentInitRetryInterval = 2 * time.Second
+	// agentInitTimeout is how long to keep trying before giving up.
+	agentInitTimeout = 60 * time.Second
 )
-
-// retryNVMLInit calls initFn until it succeeds or timeout elapses, waiting
-// interval between attempts. Used at startup so an early-boot service start
-// waits for the driver instead of failing or sleeping blind.
-func retryNVMLInit(initFn func() nvml.Return, timeout, interval time.Duration) nvml.Return {
-	deadline := time.Now().Add(timeout)
-	for {
-		ret := initFn()
-		if ret == nvml.SUCCESS {
-			return nvml.SUCCESS
-		}
-		if !time.Now().Before(deadline) {
-			return ret
-		}
-		dedupedLog.logf("WARN: NVML not ready yet (%s); retrying in %v...", nvml.ErrorString(ret), interval)
-		time.Sleep(interval)
-	}
-}
-
-func initializeNVML() (cleanupFunc func(), err error) {
-	ret := retryNVMLInit(nvml.Init, nvmlInitTimeout, nvmlInitRetryInterval)
-	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("unable to initialize NVML after %v of retries: %v", nvmlInitTimeout, nvml.ErrorString(ret))
-	}
-
-	// Idempotent: the forced-exit path in run() may call cleanup concurrently
-	// with the deferred cleanup on the main path; NVML must only be shut down
-	// once.
-	cleanupFunc = sync.OnceFunc(func() {
-		log.Println("INFO: Shutting down NVML...")
-		ret := nvml.Shutdown()
-		if ret != nvml.SUCCESS {
-			log.Printf("ERROR: Unable to shutdown NVML cleanly: %v", nvml.ErrorString(ret))
-		} else {
-			log.Println("INFO: NVML Shutdown complete.")
-		}
-	})
-
-	log.Println("INFO: NVML initialized successfully.")
-	return cleanupFunc, nil
-}
-
-// withNVML initializes NVML, runs fn, and shuts NVML down afterwards, even
-// on error. Used by the one-shot CLI commands, which fail fast on a missing
-// driver instead of blocking for nvmlInitTimeout the way the daemon's startup
-// retry does.
-func withNVML(fn func() error) error {
-	if ret := nvml.Init(); ret != nvml.SUCCESS {
-		return fmt.Errorf("unable to initialize NVML: %v", nvml.ErrorString(ret))
-	}
-	defer nvml.Shutdown()
-	return fn()
-}
 
 // gpuCardInfo is the per-device summary the template needs: the stable UUID
 // and the controllable fan count NVML reports.
@@ -1223,66 +1167,86 @@ func (g gpuCardInfo) FanOffsetExample() string {
 	return "[" + strings.Join(values, ", ") + "]"
 }
 
+// gpuIdentity reads one GPU's identity from the agent: UUID, name, controllable
+// fan count and the power-limit constraints in milliwatts (-1 = unavailable).
+func gpuIdentity(idx int) (uuid, name string, fanCount, minMW, maxMW, curMW int, err error) {
+	payload, err := agent.do("gpu-info", strconv.Itoa(idx))
+	if err != nil {
+		return "", "", -1, -1, -1, -1, err
+	}
+	fields := strings.Split(payload, "\t")
+	if len(fields) != 6 {
+		return "", "", -1, -1, -1, -1, fmt.Errorf("malformed gpu-info payload from agent: %q", payload)
+	}
+	uuid, name = fields[0], fields[1]
+	fanCount, _ = strconv.Atoi(fields[2])
+	minMW, _ = strconv.Atoi(fields[3])
+	maxMW, _ = strconv.Atoi(fields[4])
+	curMW, _ = strconv.Atoi(fields[5])
+	return uuid, name, fanCount, minMW, maxMW, curMW, nil
+}
+
 // collectUUIDs returns one entry per visible NVIDIA device, indexed by
 // hardware index, with the UUID and controllable fan count. Devices whose
-// handle or UUID cannot be read get fallback; an empty UUID never matches a
+// identity cannot be read get fallback; an empty UUID never matches a
 // config entry, so such devices are simply left unmanaged.
 func collectUUIDs(fallback string) ([]gpuCardInfo, error) {
-	count, ret := nvml.DeviceGetCount()
-	if ret != nvml.SUCCESS {
-		return nil, fmt.Errorf("unable to get NVIDIA device count: %v", nvml.ErrorString(ret))
+	countText, err := agent.do("list-gpus")
+	if err != nil {
+		return nil, err
+	}
+	count, err := strconv.Atoi(countText)
+	if err != nil {
+		return nil, fmt.Errorf("agent reported a bad device count %q", countText)
 	}
 	cards := make([]gpuCardInfo, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		cards[i] = gpuCardInfo{UUID: fallback}
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			log.Printf("WARN: unable to get handle for device %d: %v", i, nvml.ErrorString(ret))
+		uuid, _, fanCount, _, _, _, err := gpuIdentity(i)
+		if err != nil {
+			log.Printf("WARN: unable to read identity for device %d: %v", i, err)
 			continue
 		}
-		if uuid, ret := device.GetUUID(); ret == nvml.SUCCESS {
-			cards[i].UUID = strings.TrimSpace(uuid)
-		} else {
-			log.Printf("WARN: unable to read UUID for device %d: %v", i, nvml.ErrorString(ret))
+		if uuid != "" {
+			cards[i].UUID = uuid
 		}
-		if n, ret := nvml.DeviceGetNumFans(device); ret == nvml.SUCCESS {
-			cards[i].FanCount = n
+		if fanCount >= 0 {
+			cards[i].FanCount = fanCount
 		}
 	}
 	return cards, nil
 }
 
 func initializeDevices() (count int, fanCounts []int, prevFanSpeeds [][]int, hardwareUUIDs []string, err error) {
-	cards, err := collectUUIDs("")
+	countText, err := agent.do("list-gpus")
 	if err != nil {
 		return 0, nil, nil, nil, err
 	}
-	hardwareUUIDs = make([]string, len(cards))
-	for i, card := range cards {
-		hardwareUUIDs[i] = card.UUID
+	count, err = strconv.Atoi(countText)
+	if err != nil {
+		return 0, nil, nil, nil, fmt.Errorf("agent reported a bad device count %q", countText)
 	}
-	count = len(hardwareUUIDs)
 	if count == 0 {
 		return 0, nil, nil, nil, fmt.Errorf("no NVIDIA devices found")
 	}
 	log.Printf("INFO: Found %d NVIDIA device(s).", count)
 
+	hardwareUUIDs = make([]string, count)
 	fanCounts = make([]int, count)
 	prevFanSpeeds = make([][]int, count)
 	initializedDevices := 0
 
-	for i := 0; i < count; i++ {
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			log.Printf("WARN: Unable to get handle for device %d: %v. Skipping device.", i, nvml.ErrorString(ret))
+	for i := range count {
+		uuid, _, numFansInt, _, _, _, err := gpuIdentity(i)
+		if err != nil {
+			log.Printf("WARN: Unable to read identity for device %d: %v. Skipping device.", i, err)
 			fanCounts[i] = 0
 			continue
 		}
+		hardwareUUIDs[i] = uuid
 
-		var numFansInt int
-		numFansInt, ret = nvml.DeviceGetNumFans(device)
-		if ret != nvml.SUCCESS {
-			log.Printf("WARN: Unable to get fan count for device %d: %v. Assuming 0 fans or fan control not supported.", i, nvml.ErrorString(ret))
+		if numFansInt < 0 {
+			log.Printf("WARN: Unable to get fan count for device %d. Assuming 0 fans or fan control not supported.", i)
 			fanCounts[i] = 0
 			continue
 		}
@@ -1296,28 +1260,19 @@ func initializeDevices() (count int, fanCounts []int, prevFanSpeeds [][]int, har
 		log.Printf("INFO: Device %d has %d controllable fan(s). Initializing state.", i, fanCounts[i])
 		prevFanSpeeds[i] = make([]int, fanCounts[i])
 
-		var initialTemp int
-		temp, ret := nvml.DeviceGetTemperature(device, nvml.TEMPERATURE_GPU)
-		if ret == nvml.SUCCESS {
-			initialTemp = int(temp)
+		initialTemp := -1
+		if v, err := agent.do("gpu-temp", strconv.Itoa(i)); err == nil {
+			initialTemp, _ = strconv.Atoi(v)
 		} else {
-			log.Printf("WARN: Failed to get initial temperature for device %d: %v", i, nvml.ErrorString(ret))
-			initialTemp = -1
+			log.Printf("WARN: Failed to get initial temperature for device %d: %v", i, err)
 		}
 
-		for fanIdx := 0; fanIdx < fanCounts[i]; fanIdx++ {
-			speed, ret := nvml.DeviceGetFanSpeed_v2(device, fanIdx)
-			if ret == nvml.SUCCESS {
-				prevFanSpeeds[i][fanIdx] = int(speed)
+		for fanIdx := range fanCounts[i] {
+			if v, err := agent.do("gpu-fan-speed", strconv.Itoa(i), strconv.Itoa(fanIdx)); err == nil {
+				prevFanSpeeds[i][fanIdx], _ = strconv.Atoi(v)
 			} else {
-				speedLegacy, retLegacy := nvml.DeviceGetFanSpeed(device)
-				if retLegacy == nvml.SUCCESS && fanIdx == 0 {
-					log.Printf("WARN: Using legacy DeviceGetFanSpeed for initial speed for device %d Fan %d.", i, fanIdx)
-					prevFanSpeeds[i][fanIdx] = int(speedLegacy)
-				} else {
-					log.Printf("WARN: Failed to get initial speed for device %d Fan %d using v2 (%v) or legacy (%v). Using 0.", i, fanIdx, nvml.ErrorString(ret), nvml.ErrorString(retLegacy))
-					prevFanSpeeds[i][fanIdx] = 0
-				}
+				log.Printf("WARN: Failed to get initial speed for device %d Fan %d: %v. Using 0.", i, fanIdx, err)
+				prevFanSpeeds[i][fanIdx] = 0
 			}
 		}
 		log.Printf("INFO: Initial state for device %d: Temp=%d°C, Fan Speeds=%v%%", i, initialTemp, prevFanSpeeds[i])
@@ -1342,38 +1297,13 @@ func applyPowerLimit(config Config, s *daemonState) {
 		}
 		applied = true
 
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			log.Printf("WARN: Unable to get handle for GPU %d: cannot set power limit. %v", i, nvml.ErrorString(ret))
-			return
-		}
-
-		minMW, maxMW, ret := nvml.DeviceGetPowerManagementLimitConstraints(device)
-		if ret != nvml.SUCCESS {
-			log.Printf("WARN: Unable to get power limit constraints for GPU %d: cannot set power limit. %v", i, nvml.ErrorString(ret))
-			return
-		}
-
-		limitMW := int64(g.PowerLimitW) * 1000 // convert user-specified watts → milliwatts for NVML
-		if limitMW < int64(minMW) {
-			log.Printf("INFO: Requested power limit %d W for GPU %d (%s) is below minimum (%d mW). Clamping to minimum.", g.PowerLimitW, i, g.UUID, minMW)
-			limitMW = int64(minMW)
-		} else if limitMW > int64(maxMW) {
-			log.Printf("INFO: Requested power limit %d W for GPU %d (%s) exceeds maximum (%d mW). Clamping to maximum.", g.PowerLimitW, i, g.UUID, maxMW)
-			limitMW = int64(maxMW)
-		}
-
-		// Read the current limit before overwriting it: NVML does not tell us
-		// what the old value was, and the log should show it honestly.
-		originalMW, limRet := nvml.DeviceGetPowerManagementLimit(device)
-
-		ret = nvml.DeviceSetPowerManagementLimit(device, uint32(limitMW))
-		if ret != nvml.SUCCESS {
-			log.Printf("ERROR: Unable to set power limit for GPU %d (%s) to %d W (%s).", i, g.UUID, g.PowerLimitW, nvml.ErrorString(ret))
-		} else if limRet == nvml.SUCCESS && int64(originalMW) != limitMW {
-			log.Printf("INFO: Set power limit for GPU %d (%s) to %d W (was %d W).", i, g.UUID, limitMW/1000, originalMW/1000)
+		// The agent clamps to the card's constraints and reports the applied
+		// value; the daemon logs it.
+		appliedW, err := agent.do("set-power-limit", strconv.Itoa(i), strconv.Itoa(g.PowerLimitW))
+		if err != nil {
+			log.Printf("ERROR: Unable to set power limit for GPU %d (%s) to %d W: %v", i, g.UUID, g.PowerLimitW, err)
 		} else {
-			log.Printf("INFO: Set power limit for GPU %d (%s) to %d W.", i, g.UUID, limitMW/1000)
+			log.Printf("INFO: Set power limit for GPU %d (%s) to %s W.", i, g.UUID, appliedW)
 		}
 	})
 	if !applied {
@@ -1402,10 +1332,11 @@ const killEscalationGrace = 10 * time.Second
 // config.sourceList. It holds everything needed to read the source's
 // temperature and (when it supplies power) its energy counter.
 type sourceRuntime struct {
-	dev     nvml.Device    // gpu sources: resolved NVML device; nil otherwise
-	ceiling int            // plausible-temperature ceiling; <=0 means the fallback
-	path    string         // sysfs sources: resolved absolute temp file; "" for gpu
-	counter *sourceCounter // non-nil only when the source supplies power
+	devIdx   int            // gpu sources: NVML hardware index; -1 otherwise
+	ceiling  int            // plausible-temperature ceiling; <=0 means the fallback
+	hwmonDir string         // hwmon temperature sources: device dir base name; "" when unresolved
+	tempN    int            // hwmon temperature sources: temp input number; 0 when unresolved
+	counter  *sourceCounter // non-nil only when the source supplies power
 }
 
 // sourceCounter derives the average power in watts over the interval since the
@@ -1431,10 +1362,10 @@ func (c *sourceCounter) powerW() (int, bool) {
 // daemonState is all the runtime state of the managed fleet: per-fan-row
 // speed/floor/critical bookkeeping and per-source-row sampling state. It is
 // sized from the runtime-resolved config by newDaemonState. Everything in it
-// belongs to the monitoring loop's goroutine except nvmlMu, which the
-// forced-exit cleanup path in run() also takes so no NVML call can race
-// nvml.Shutdown(). Always pass it by pointer: the struct contains a mutex and
-// must never be copied.
+// belongs to the monitoring loop's goroutine except agentMu, which the
+// forced-exit cleanup path in run() also takes so no hardware request is in
+// flight when the fans are released. Always pass it by pointer: the struct
+// contains a mutex and must never be copied.
 type daemonState struct {
 	managedByIndex []int // hardware index -> config.GPUs index; -1 = unmanaged, never commanded
 	fanCounts      []int // hardware index -> NVML fan count
@@ -1452,7 +1383,7 @@ type daemonState struct {
 	sources      []sourceRuntime      // parallel to config.sourceList
 	killAttempts map[uint32]time.Time // PID -> first SIGTERM time; see killGPUProcesses
 	hold         *speedHoldTracker
-	nvmlMu       sync.Mutex
+	agentMu      sync.Mutex
 }
 
 // newDaemonState sizes all per-fan-row state from the resolved config: the
@@ -1523,7 +1454,7 @@ func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string
 	for i := range config.Fans {
 		f := &config.Fans[i]
 		f.hwIdx = -1
-		f.sysfsDir = ""
+		f.hwmonDir = ""
 		f.disabled = false
 		f.pwmEnableMemo = nil
 		f.pwmManualSet = nil
@@ -1532,7 +1463,7 @@ func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string
 		case f.GPU != nil:
 			idx, ok := uuidIdx[strings.TrimSpace(*f.GPU)]
 			if !ok {
-				dedupedLog.logf("WARN: fans[%d]: GPU %s matches no NVIDIA device on this system; disabling the entry (its channels are left to driver/EC control).", i, strings.TrimSpace(*f.GPU))
+				dedupedLog.logf("WARN: %s: GPU %s matches no NVIDIA device on this system; disabling the entry (its channels are left to driver/EC control).", f.label(i), strings.TrimSpace(*f.GPU))
 				f.disabled = true
 				continue
 			}
@@ -1544,7 +1475,7 @@ func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string
 				nvmlFans = fanCounts[idx]
 			}
 			if len(f.Channels) == 0 && nvmlFans == 0 {
-				dedupedLog.logf("WARN: fans[%d]: GPU %d (%s) reports no controllable fans (passively cooled or unsupported); disabling the entry.", i, idx, strings.TrimSpace(*f.GPU))
+				dedupedLog.logf("WARN: %s: GPU %d (%s) reports no controllable fans (passively cooled or unsupported); disabling the entry.", f.label(i), idx, strings.TrimSpace(*f.GPU))
 				f.disabled = true
 				continue
 			}
@@ -1555,9 +1486,9 @@ func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string
 			}
 		default: // hwmon item: drives pwmN channels of one hwmon device
 			var ok bool
-			f.sysfsDir, ok = hwmonDirs[*f.Hwmon]
+			f.hwmonDir, ok = hwmonDirs[*f.Hwmon]
 			if !ok {
-				dedupedLog.logf("WARN: fans[%d]: hwmon %q has no directory under /sys/class/hwmon (is the driver loaded?); disabling the entry.", i, *f.Hwmon)
+				dedupedLog.logf("WARN: %s: hwmon %q has no directory under /sys/class/hwmon (is the driver loaded?); disabling the entry.", f.label(i), *f.Hwmon)
 				f.disabled = true
 				continue
 			}
@@ -1568,7 +1499,7 @@ func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string
 			f.pwmManualSet = make([]bool, f.channelCount)
 			for c := range f.pwmEnableMemo {
 				f.pwmEnableMemo[c] = -1
-				if v, err := readIntFile(filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d_enable", f.pwmFileN(c)))); err == nil {
+				if v, err := agentInt("hwmon-pwm-enable", f.hwmonDir, strconv.Itoa(f.pwmFileN(c))); err == nil {
 					f.pwmEnableMemo[c] = v
 				}
 			}
@@ -1589,7 +1520,7 @@ func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string
 		}
 
 		if extra := len(f.FanOffset) - f.channelCount; extra > 0 && !f.disabled {
-			dedupedLog.logf("WARN: fans[%d]: fan-offset lists %d more entries than the %d channel(s) it drives; extras ignored.", i, extra, f.channelCount)
+			dedupedLog.logf("WARN: %s: fan-offset lists %d more entries than the %d channel(s) it drives; extras ignored.", f.label(i), extra, f.channelCount)
 		}
 	}
 }
@@ -1605,26 +1536,30 @@ func resolveFanInput(config *Config, f *FanConfig, hwmonDirs map[string]string, 
 	case sourceGPU:
 		idx, ok := uuidIdx[in.resolved.GPUUUID]
 		if !ok {
-			dedupedLog.logf("WARN: fans[%d]: input source %q matches no NVIDIA device on this system; disabling that input.", i, in.resolved.describe())
+			dedupedLog.logf("WARN: %s: input source %q matches no NVIDIA device on this system; disabling that input.", f.label(i), in.resolved.describe())
 			in.disabled = true
 			return
 		}
 		in.hwIdx = idx
-	case sourceHwmon, sourcePath:
-		path := in.resolved.Path
-		if in.resolved.Kind == sourceHwmon {
-			dir, ok := hwmonDirs[in.resolved.Hwmon]
-			if !ok {
-				dedupedLog.logf("WARN: fans[%d]: input source hwmon %q has no directory under /sys/class/hwmon (is the driver loaded?); disabling that input.", i, in.resolved.Hwmon)
-				in.disabled = true
-				return
-			}
-			path = filepath.Join(dir, in.resolved.File)
+	case sourceHwmon:
+		dir, ok := hwmonDirs[in.resolved.Hwmon]
+		if !ok {
+			dedupedLog.logf("WARN: %s: input source hwmon %q has no directory under /sys/class/hwmon (is the driver loaded?); disabling that input.", f.label(i), in.resolved.Hwmon)
+			in.disabled = true
+			return
+		}
+		// The agent's hwmon ops take a temp input number, never a file name:
+		// a source file that is not tempN_input can never resolve.
+		n, ok := tempInputN(in.resolved.File)
+		if !ok {
+			dedupedLog.logf("WARN: %s: input source %q is not a tempN_input name; disabling that input.", f.label(i), in.resolved.describe())
+			in.disabled = true
+			return
 		}
 		// Check the source reads now: an input that cannot read its source
 		// would otherwise warn every cycle and do nothing forever.
-		if _, err := readIntFile(path); err != nil {
-			dedupedLog.logf("WARN: fans[%d]: input source %q is unreadable (%v); disabling that input.", i, in.resolved.describe(), err)
+		if _, err := agentInt("hwmon-temp", dir, strconv.Itoa(n)); err != nil {
+			dedupedLog.logf("WARN: %s: input source %q is unreadable (%v); disabling that input.", f.label(i), in.resolved.describe(), err)
 			in.disabled = true
 		}
 	}
@@ -1640,12 +1575,11 @@ func wireSourceRuntimes(config Config, s *daemonState, uuidIdx map[string]int, h
 	for row := 1; row < len(config.sourceList); row++ {
 		spec := config.sourceList[row]
 		var rt sourceRuntime
+		rt.devIdx = -1
 		switch spec.Kind {
 		case sourceGPU:
 			if idx, ok := uuidIdx[spec.GPUUUID]; ok {
-				if dev, ret := nvml.DeviceGetHandleByIndex(idx); ret == nvml.SUCCESS {
-					rt.dev = dev
-				}
+				rt.devIdx = idx
 				// The matched card action's shutdown threshold is the natural
 				// plausibility ceiling; 0 falls back to 125 in
 				// plausibleTemperature.
@@ -1654,11 +1588,12 @@ func wireSourceRuntimes(config Config, s *daemonState, uuidIdx map[string]int, h
 				}
 			}
 		case sourceHwmon:
-			if dir, ok := hwmonDirs[spec.Hwmon]; ok {
-				rt.path = filepath.Join(dir, spec.File)
+			if dir, has := hwmonDirs[spec.Hwmon]; has {
+				if n, isTemp := tempInputN(spec.File); isTemp {
+					rt.hwmonDir = dir
+					rt.tempN = n
+				}
 			}
-		case sourcePath:
-			rt.path = spec.Path
 		}
 		if spec.suppliesPower() {
 			rt.counter = newSourceCounter(spec, rt, hwmonDirs)
@@ -1669,20 +1604,24 @@ func wireSourceRuntimes(config Config, s *daemonState, uuidIdx map[string]int, h
 
 // newSourceCounter builds the energy-counter reader for one power-supplying
 // source, or nil when it cannot be built: gpu sources use NVML's cumulative
-// board energy (mJ); sysfs sources read a counter file (µJ) and wrap at the
-// sibling max_energy_range_uj when that file exists.
+// board energy (mJ); powercap sources read a powercap:<domain> energy_uj
+// counter (µJ) and wrap at its max_energy_range_uj when that exists.
 func newSourceCounter(spec SourceSpec, rt sourceRuntime, hwmonDirs map[string]string) *sourceCounter {
 	if spec.Kind == sourceGPU {
-		if rt.dev == nil {
+		if rt.devIdx < 0 {
 			dedupedLog.logf("WARN: min-hold-w on source %q is inactive: no NVML device resolved for it.", spec.describe())
 			return nil
 		}
-		dev := rt.dev
+		idx := rt.devIdx
 		return &sourceCounter{
 			read: func() (uint64, error) {
-				e, ret := dev.GetTotalEnergyConsumption()
-				if ret != nvml.SUCCESS {
-					return 0, fmt.Errorf("board energy counter unavailable: %v", nvml.ErrorString(ret))
+				v, err := agent.do("gpu-energy", strconv.Itoa(idx))
+				if err != nil {
+					return 0, fmt.Errorf("board energy counter unavailable: %w", err)
+				}
+				e, aerr := strconv.ParseUint(strings.TrimSpace(v), 10, 64)
+				if aerr != nil {
+					return 0, fmt.Errorf("board energy counter unreadable: %q: %w", v, aerr)
 				}
 				return e, nil
 			},
@@ -1690,39 +1629,26 @@ func newSourceCounter(spec SourceSpec, rt sourceRuntime, hwmonDirs map[string]st
 		}
 	}
 
-	addr, err := parseSourceAddress(spec.Power)
-	if err != nil {
-		dedupedLog.logf("WARN: source %q: unparseable power: address %q (%v); min-hold-w stays inactive.", spec.describe(), spec.Power, err)
-		return nil
-	}
-	var path, wrapPath string
-	switch addr.Kind {
-	case sourcePath:
-		path = addr.Path
-		wrapPath = filepath.Join(filepath.Dir(addr.Path), "max_energy_range_uj")
-	case sourceHwmon:
-		if dir, ok := hwmonDirs[addr.Hwmon]; ok {
-			path = filepath.Join(dir, addr.File)
-			wrapPath = filepath.Join(dir, "max_energy_range_uj")
-		}
-	}
-	if path == "" {
-		dedupedLog.logf("WARN: source %q: power: address %q resolved to nothing on this system; min-hold-w stays inactive.", spec.describe(), spec.Power)
+	// Power addresses name a powercap domain: everything under /sys/class/
+	// powercap is the agent's to reach, the daemon only knows the domain.
+	domain, ok := strings.CutPrefix(spec.Power, "powercap:")
+	if !ok || domain == "" {
+		dedupedLog.logf("WARN: source %q: power: address %q is not a powercap:<domain> address; min-hold-w stays inactive.", spec.describe(), spec.Power)
 		return nil
 	}
 	var wrap uint64
-	if v, err := readIntFile(wrapPath); err == nil && v > 0 {
+	if v, err := agentInt("powercap-read", domain, "max_energy_range_uj"); err == nil && v > 0 {
 		wrap = uint64(v)
 	}
 	return &sourceCounter{
 		read: func() (uint64, error) {
-			v, err := readIntFile(path)
+			v, err := agentInt("powercap-read", domain, "energy_uj")
 			if err != nil {
 				return 0, err
 			}
 			return uint64(v), nil
 		},
-		scale: 1e6, // sysfs energy counters are µJ
+		scale: 1e6, // powercap energy counters are µJ
 		wrap:  wrap,
 	}
 }
@@ -1737,25 +1663,27 @@ func forManaged(managedByIndex []int, fn func(hwIdx, cfgIdx int)) {
 	}
 }
 
-// setFanSpeed puts one fan under manual control and commands a speed. It is
-// the single path through which the daemon ever writes a fan speed, shared by
-// normal range control and emergency cooling. A fan whose driver rejects the
-// MANUAL policy is left to the driver: commanding a speed on it would do
-// nothing either way.
-func setFanSpeed(device nvml.Device, deviceIdx, fanIdx, speed int) bool {
-	if ret := nvml.DeviceSetFanControlPolicy(device, fanIdx, nvml.FAN_POLICY_MANUAL); ret != nvml.SUCCESS {
-		if ret != nvml.ERROR_NOT_SUPPORTED {
-			dedupedLog.logf("ERROR: Unable to set manual fan control policy for GPU %d Fan %d: %v", deviceIdx, fanIdx, nvml.ErrorString(ret))
-		} else {
+// setFanSpeed puts one fan under manual control and commands a speed, through
+// the agent. It is the single path through which the daemon ever writes a fan
+// speed, shared by normal range control and emergency cooling. A fan whose
+// driver rejects the MANUAL policy is left to the driver: commanding a speed
+// on it would do nothing either way.
+func setFanSpeed(deviceIdx, fanIdx, speed int) bool {
+	if _, err := agent.do("set-gpu-fan", strconv.Itoa(deviceIdx), strconv.Itoa(fanIdx), strconv.Itoa(speed)); err != nil {
+		if isNotSupported(err) {
 			dedupedLog.logf("WARN: Manual fan control policy not supported for GPU %d Fan %d; leaving it to the driver.", deviceIdx, fanIdx)
+		} else {
+			dedupedLog.logf("ERROR: Unable to set fan speed for GPU %d Fan %d to %d%%: %v", deviceIdx, fanIdx, speed, err)
 		}
 		return false
 	}
-	if ret := nvml.DeviceSetFanSpeed_v2(device, fanIdx, speed); ret != nvml.SUCCESS {
-		dedupedLog.logf("ERROR: Unable to set fan speed for GPU %d Fan %d to %d%%: %v", deviceIdx, fanIdx, speed, nvml.ErrorString(ret))
-		return false
-	}
 	return true
+}
+
+// isNotSupported reports whether an agent error is the driver refusing manual
+// fan control: the agent answers exactly "not-supported" for that case.
+func isNotSupported(err error) bool {
+	return err != nil && err.Error() == "not-supported"
 }
 
 // killGPUProcesses terminates every process NVML reports on the device.
@@ -1763,29 +1691,24 @@ func setFanSpeed(device nvml.Device, deviceIdx, fanIdx, speed int) bool {
 // monitoring cycle while a GPU stays at or above critical-temp, and the map
 // ensures each process is signalled at most twice (SIGTERM, then SIGKILL once
 // the grace period elapses) instead of being re-signalled every cycle.
-func (s *daemonState) killGPUProcesses(device nvml.Device, deviceIdx int) {
+func (s *daemonState) killGPUProcesses(deviceIdx int) {
 	var pidsToKill []uint32
 
-	computeProcesses, ret := nvml.DeviceGetComputeRunningProcesses(device)
-	if ret == nvml.SUCCESS {
-		for _, proc := range computeProcesses {
-			pidsToKill = append(pidsToKill, proc.Pid)
-			dedupedLog.logf("CRITICAL: Found compute process PID %d on GPU %d", proc.Pid, deviceIdx)
-		}
-	} else if ret != nvml.ERROR_NOT_SUPPORTED {
-		dedupedLog.logf("ERROR: Unable to get compute processes for GPU %d: %v", deviceIdx, nvml.ErrorString(ret))
-	}
-
-	graphicsProcesses, ret := nvml.DeviceGetGraphicsRunningProcesses(device)
-	if ret == nvml.SUCCESS {
-		for _, proc := range graphicsProcesses {
-			if !slices.Contains(pidsToKill, proc.Pid) {
-				pidsToKill = append(pidsToKill, proc.Pid)
-				dedupedLog.logf("CRITICAL: Found graphics process PID %d on GPU %d", proc.Pid, deviceIdx)
+	// The agent enumerates what NVML reports on the device; the daemon owns
+	// the signalling below.
+	pidText, err := agent.do("kill-gpu-procs", strconv.Itoa(deviceIdx))
+	switch {
+	case err != nil:
+		dedupedLog.logf("ERROR: Unable to list processes for GPU %d: %v", deviceIdx, err)
+	case pidText != "":
+		for _, field := range strings.Fields(pidText) {
+			pid, perr := strconv.ParseUint(field, 10, 32)
+			if perr != nil {
+				continue
 			}
+			pidsToKill = append(pidsToKill, uint32(pid))
+			dedupedLog.logf("CRITICAL: Found process PID %d on GPU %d", pid, deviceIdx)
 		}
-	} else if ret != nvml.ERROR_NOT_SUPPORTED {
-		dedupedLog.logf("ERROR: Unable to get graphics processes for GPU %d: %v", deviceIdx, nvml.ErrorString(ret))
 	}
 
 	if len(pidsToKill) == 0 {
@@ -1838,7 +1761,7 @@ type speedHoldTracker struct {
 func newSpeedHoldTracker(minHoldSeconds []int, count int, fanCounts []int) *speedHoldTracker {
 	lastRaise := make([][]time.Time, count)
 	minHold := make([]time.Duration, count)
-	for i := 0; i < count; i++ {
+	for i := range count {
 		lastRaise[i] = make([]time.Time, fanCounts[i])
 		minHold[i] = time.Duration(minHoldSeconds[i]) * time.Second
 	}
@@ -1893,21 +1816,25 @@ func sampleAllSources(config Config, s *daemonState) (temps []int, sampled []boo
 		var read func() (int, error)
 		switch {
 		case spec.Kind == sourceGPU:
-			if rt.dev == nil {
+			if rt.devIdx < 0 {
 				continue // unresolvable gpu source: its fans were disabled at startup
 			}
-			dev := rt.dev
+			idx := rt.devIdx
 			read = func() (int, error) {
-				temp, ret := nvml.DeviceGetTemperature(dev, nvml.TEMPERATURE_GPU)
-				if ret != nvml.SUCCESS {
-					return 0, fmt.Errorf("GPU temperature unavailable: %v", nvml.ErrorString(ret))
+				v, err := agent.do("gpu-temp", strconv.Itoa(idx))
+				if err != nil {
+					return 0, err
 				}
-				return int(temp), nil
+				temp, aerr := strconv.Atoi(strings.TrimSpace(v))
+				if aerr != nil {
+					return 0, fmt.Errorf("GPU temperature unreadable: %q: %w", v, aerr)
+				}
+				return temp, nil
 			}
-		case rt.path != "":
-			path := rt.path
+		case rt.hwmonDir != "":
+			dir, n := rt.hwmonDir, rt.tempN
 			read = func() (int, error) {
-				milli, err := readIntFile(path)
+				milli, err := agentInt("hwmon-temp", dir, strconv.Itoa(n))
 				if err != nil {
 					return 0, err
 				}
@@ -1938,8 +1865,8 @@ func sampleAllSources(config Config, s *daemonState) (temps []int, sampled []boo
 }
 
 func processDevices(config Config, s *daemonState, forceUpdate bool) {
-	s.nvmlMu.Lock()
-	defer s.nvmlMu.Unlock()
+	s.agentMu.Lock()
+	defer s.agentMu.Unlock()
 
 	temps, sampled := sampleAllSources(config, s)
 
@@ -1997,24 +1924,24 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 			card := in.cardAction(config)
 			if !s.criticalActive[i] {
 				s.criticalActive[i] = true
-				log.Printf("CRITICAL: fans[%d] input %d source %q at %d°C is at or above critical-temp (%d°C)! Activating emergency cooling.", i, criticalIdx, in.resolved.describe(), temps[in.sourceIdx], card.CriticalTemp)
+				log.Printf("CRITICAL: %s input %d source %q at %d°C is at or above critical-temp (%d°C)! Activating emergency cooling.", f.label(i), criticalIdx, in.resolved.describe(), temps[in.sourceIdx], card.CriticalTemp)
 			}
 			s.floorAuto[i] = false // manual control now owns the fans; floor tracking is stale
-			for c := 0; c < f.channelCount; c++ {
+			for c := range f.channelCount {
 				// Record the speed only on a successful write, so a channel whose
 				// write keeps failing retries every cycle instead of being
 				// remembered as emergency-cooled.
 				if s.writeChannel(config, i, c, CriticalFanSpeed) {
 					if s.prevFanSpeeds[i][c] != CriticalFanSpeed {
-						dedupedLog.logf("CRITICAL: fans[%d] channel %d set to %d%% (emergency)", i, c, CriticalFanSpeed)
+						dedupedLog.logf("CRITICAL: %s channel %d set to %d%% (emergency)", f.label(i), c, CriticalFanSpeed)
 					}
 					s.prevFanSpeeds[i][c] = CriticalFanSpeed
 				}
 			}
 			if card.KillProcesses {
-				s.killGPUProcesses(s.sources[in.sourceIdx].dev, in.hwIdx)
+				s.killGPUProcesses(in.hwIdx)
 			} else {
-				dedupedLog.logf("INFO: kill-processes is disabled; running processes on the source GPU of fans[%d] are not terminated.", i)
+				dedupedLog.logf("INFO: kill-processes is disabled; running processes on the source GPU of %s are not terminated.", f.label(i))
 			}
 			continue
 		}
@@ -2026,7 +1953,7 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 			// the transition only, not every cycle.
 			if !s.floorAuto[i] {
 				s.floorAuto[i] = true
-				dedupedLog.logf("INFO: fans[%d]: every source is below floor-temperature (hottest %d°C): leaving fan(s) to driver/firmware control.", i, hottest)
+				dedupedLog.logf("INFO: %s: every source is below floor-temperature (hottest %d°C): leaving fan(s) to driver/firmware control.", f.label(i), hottest)
 				f.releaseToDriver()
 			}
 			continue
@@ -2037,10 +1964,10 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 			// last manual speed.
 			s.floorAuto[i] = false
 			forceUpdate = true
-			dedupedLog.logf("INFO: fans[%d] back at or above floor-temperature: resuming manual fan control.", i)
+			dedupedLog.logf("INFO: %s back at or above floor-temperature: resuming manual fan control.", f.label(i))
 		}
 
-		for c := 0; c < f.channelCount; c++ {
+		for c := range f.channelCount {
 			// The fan runs the max of its inputs' demanded speeds: each input
 			// translates its own source's temperature through its own curve, and
 			// whichever demands more cooling wins. Step-mode hysteresis inference
@@ -2069,12 +1996,21 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 
 			if forceUpdate || newFanSpeed != s.prevFanSpeeds[i][c] {
 				if s.writeChannel(config, i, c, commanded) {
-					log.Printf("INFO: Updated fans[%d] channel %d: Temp=%d°C, PrevSpeed=%d%%, NewSpeed=%d%%", i, c, hottest, s.prevFanSpeeds[i][c], commanded)
+					log.Printf("INFO: Updated %s channel %d: Temp=%d°C, PrevSpeed=%d%%, NewSpeed=%d%%", f.label(i), c, hottest, s.prevFanSpeeds[i][c], commanded)
 					s.prevFanSpeeds[i][c] = newFanSpeed
 				}
 			}
 		}
 	}
+}
+
+// label identifies this fan item in log lines: the optional config name:
+// when set, otherwise the positional fans[i] tag.
+func (f *FanConfig) label(i int) string {
+	if n := strings.TrimSpace(f.Name); n != "" {
+		return n
+	}
+	return fmt.Sprintf("fans[%d]", i)
 }
 
 // nvmlChan maps channel c to its NVML fan index: the explicit channels:
@@ -2093,26 +2029,21 @@ func (s *daemonState) writeChannel(config Config, fanRow, channel, speedPct int)
 	f := &config.Fans[fanRow]
 	if f.Hwmon != nil {
 		if err := f.writeSysfsChannel(channel, speedPct); err != nil {
-			dedupedLog.logf("ERROR: fans[%d]: unable to write pwm%d for %d%%: %v", fanRow, f.pwmFileN(channel), speedPct, err)
+			dedupedLog.logf("ERROR: %s: unable to write pwm%d for %d%%: %v", f.label(fanRow), f.pwmFileN(channel), speedPct, err)
 			return false
 		}
 		return true
 	}
 	if f.hwIdx < 0 {
-		dedupedLog.logf("ERROR: fans[%d]: no NVML device for its gpu source; cannot command a fan.", fanRow)
+		dedupedLog.logf("ERROR: %s: no NVML device for its gpu source; cannot command a fan.", f.label(fanRow))
 		return false
 	}
-	device, ret := nvml.DeviceGetHandleByIndex(f.hwIdx)
-	if ret != nvml.SUCCESS {
-		dedupedLog.logf("ERROR: fans[%d]: unable to get handle for GPU %d: %v", fanRow, f.hwIdx, nvml.ErrorString(ret))
-		return false
-	}
-	return setFanSpeed(device, f.hwIdx, f.nvmlChan(channel), speedPct)
+	return setFanSpeed(f.hwIdx, f.nvmlChan(channel), speedPct)
 }
 
 // pwmFileN maps a channel dimension index to the pwmN file it drives: the
 // item's channels: entry when given (1-based, matching sysfs naming),
-// otherwise the identity 1, 2, 3….
+// otherwise the identity 1, 2, 3...
 func (f *FanConfig) pwmFileN(dim int) int {
 	if dim < len(f.Channels) {
 		return f.Channels[dim]
@@ -2128,19 +2059,18 @@ func (f *FanConfig) pwmFileN(dim int) int {
 // chip register, not a scale for pwm%d, so scaling writes by it would be wrong
 func (f *FanConfig) writeSysfsChannel(channel, speedPct int) error {
 	fileN := f.pwmFileN(channel)
-	enablePath := filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d_enable", fileN))
-	pwmPath := filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d", fileN))
 	if !f.pwmManualSet[channel] {
 		// Some hwmon devices (corsair-cpro, aquacomputer, max6639, ...)
 		// expose a writable pwm%d but no pwm%d_enable, ENOENT is fine here
-		if err := os.WriteFile(enablePath, []byte("1\n"), 0o644); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if _, err := agent.do("hwmon-pwm-enable", f.hwmonDir, strconv.Itoa(fileN), "1"); err != nil && !isENOENT(err) {
 			return err
 		}
 		f.pwmManualSet[channel] = true
 	}
 	// Round, don't truncate: truncation loses up to a whole % on readback
 	// (floor(floor(2.55p)/2.55) < p for most p) and under-speeds the fan.
-	return os.WriteFile(pwmPath, []byte(fmt.Sprintf("%d\n", (speedPct*255+50)/100)), 0o644)
+	_, err := agent.do("hwmon-pwm", f.hwmonDir, strconv.Itoa(fileN), strconv.Itoa((speedPct*255+50)/100))
+	return err
 }
 
 // releaseToDriver leaves every channel of this fan item to driver/firmware
@@ -2154,14 +2084,9 @@ func (f *FanConfig) releaseToDriver() {
 	if f.hwIdx < 0 {
 		return
 	}
-	device, ret := nvml.DeviceGetHandleByIndex(f.hwIdx)
-	if ret != nvml.SUCCESS {
-		dedupedLog.logf("ERROR: Unable to get handle for GPU %d during fan release: %v", f.hwIdx, nvml.ErrorString(ret))
-		return
-	}
-	for c := 0; c < f.channelCount; c++ {
-		if ret := nvml.DeviceSetFanControlPolicy(device, f.nvmlChan(c), nvml.FAN_POLICY_TEMPERATURE_CONTINOUS_SW); ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
-			dedupedLog.logf("ERROR: Unable to set auto fan control policy for GPU %d Fan %d: %v", f.hwIdx, f.nvmlChan(c), nvml.ErrorString(ret))
+	for c := range f.channelCount {
+		if _, err := agent.do("release-gpu-fan", strconv.Itoa(f.hwIdx), strconv.Itoa(f.nvmlChan(c))); err != nil {
+			dedupedLog.logf("ERROR: Unable to set auto fan control policy for GPU %d Fan %d: %v", f.hwIdx, f.nvmlChan(c), err)
 		}
 	}
 }
@@ -2186,8 +2111,7 @@ func (f *FanConfig) releaseSysfsChannel(channel int) error {
 	if memo < 0 || memo == 1 || !f.pwmManualSet[channel] {
 		return nil
 	}
-	enablePath := filepath.Join(f.sysfsDir, fmt.Sprintf("pwm%d_enable", f.pwmFileN(channel)))
-	if err := os.WriteFile(enablePath, []byte(fmt.Sprintf("%d\n", memo)), 0o644); err != nil {
+	if _, err := agent.do("hwmon-pwm-enable", f.hwmonDir, strconv.Itoa(f.pwmFileN(channel)), strconv.Itoa(memo)); err != nil {
 		return err
 	}
 	// The channel is back in firmware mode: clear the manual flag so the
@@ -2298,15 +2222,12 @@ func renderCurvePreview(config Config, hardwareUUIDs []string, hwmonDirs map[str
 					_, found := hwmonDirs[in.resolved.Hwmon]
 					srcMark = presenceMark(found, stdoutIsTTY(), in.resolved.Hwmon)
 				}
-			case sourcePath:
-				_, err := os.Stat(in.resolved.Path)
-				srcMark = presenceMark(err == nil, stdoutIsTTY(), "file")
 			}
 			mode := in.Curve
 			if mode == "gcurve" {
 				mode = fmt.Sprintf("gcurve gamma=%g", in.Gamma)
 			}
-			label := fmt.Sprintf("fans[%d]", i)
+			label := f.label(i)
 			if len(f.Inputs) > 1 {
 				label += fmt.Sprintf(" inputs[%d]", j)
 			}
@@ -2337,7 +2258,7 @@ func readHwmonDirs(config Config) map[string]string {
 	if _, err := os.Stat("/sys/class/hwmon"); err != nil {
 		return nil
 	}
-	dirs, err := resolveHwmonDirs("/sys/class/hwmon", hwmonNamesInConfig(config))
+	dirs, err := resolveHwmonDirs(hwmonNamesInConfig(config))
 	if err != nil {
 		return nil
 	}
@@ -2356,26 +2277,58 @@ type pwmFanDevice struct {
 	TempFile string // lowest-numbered tempN_input file name, "" if none
 }
 
-// scanHwmonDevices lists every hwmonN directory under a class path (e.g.
-// /sys/class/hwmon) that exposes at least one pwmN or tempN_input file, in
-// directory order, nameless devices included (they are real temperature
-// sources, addressable by absolute path). classPath is a parameter so tests
-// can point at a fake tree.
-func scanHwmonDevices(classPath string) []pwmFanDevice {
-	entries, err := os.ReadDir(classPath)
+// scanHwmonDevices lists every hwmonN directory under /sys/class/hwmon that
+// exposes at least one pwmN, tempN_input or fanN_input file, in directory
+// order, via the agent's scan-hwmon op.
+func scanHwmonDevices() []pwmFanDevice {
+	payload, err := agent.do("scan-hwmon")
 	if err != nil {
+		dedupedLog.logf("WARN: agent hwmon scan failed: %v", err)
 		return nil
 	}
 	var devices []pwmFanDevice
-	for _, entry := range entries {
-		if !strings.HasPrefix(entry.Name(), "hwmon") {
+	for _, devText := range strings.Split(payload, ";") {
+		if devText == "" {
 			continue
 		}
-		if dev, ok := scanHwmonPWMDevice(filepath.Join(classPath, entry.Name())); ok {
-			devices = append(devices, dev)
+		// Tab-separated: the device field is a PCI ID (0000:00:18.3) and can
+		// contain colons, which is why the agent does not use ':' as a field
+		// separator here.
+		fields := strings.Split(devText, "\t")
+		if len(fields) != 6 {
+			continue
 		}
+		dev := pwmFanDevice{Dir: fields[0], Name: fields[1], Device: fields[2]}
+		dev.Channels = parseIntList(fields[3])
+		dev.Temps = parseIntList(fields[4])
+		dev.Fans = parseIntList(fields[5])
+		if len(dev.Channels) == 0 && len(dev.Temps) == 0 && len(dev.Fans) == 0 {
+			continue
+		}
+		if len(dev.Temps) > 0 {
+			dev.TempFile = fmt.Sprintf("temp%d_input", dev.Temps[0])
+		}
+		devices = append(devices, dev)
 	}
 	return devices
+}
+
+// parseIntList parses the agent's comma-joined int lists ("1,2,3", possibly
+// empty) into a slice.
+func parseIntList(s string) []int {
+	if s == "" {
+		return nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]int, len(parts))
+	for i, p := range parts {
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return nil
+		}
+		out[i] = n
+	}
+	return out
 }
 
 // findHwmonPWMDevices returns the addressable-by-name subset of
@@ -2383,10 +2336,10 @@ func scanHwmonDevices(classPath string) []pwmFanDevice {
 // --write-config seeds fans: entries from. Devices sharing a name are
 // collapsed to the first: name-based sysfs addressing cannot tell them apart
 // anyway (resolveHwmonDirs makes the same choice).
-func findHwmonPWMDevices(classPath string) []pwmFanDevice {
+func findHwmonPWMDevices() []pwmFanDevice {
 	var devices []pwmFanDevice
 	seen := make(map[string]bool)
-	for _, dev := range scanHwmonDevices(classPath) {
+	for _, dev := range scanHwmonDevices() {
 		if len(dev.Channels) == 0 || dev.Name == "" || seen[dev.Name] {
 			continue
 		}
@@ -2396,66 +2349,11 @@ func findHwmonPWMDevices(classPath string) []pwmFanDevice {
 	return devices
 }
 
-// scanHwmonPWMDevice reports whether one hwmon directory exposes any pwmN
-// control or tempN_input file and, if so, which. Nameless devices are
-// reported with an empty Name: they cannot be addressed by name, only by
-// absolute path.
-func scanHwmonPWMDevice(dir string) (pwmFanDevice, bool) {
-	dev := pwmFanDevice{Dir: filepath.Base(dir)}
-	if nameData, err := os.ReadFile(filepath.Join(dir, "name")); err == nil {
-		dev.Name = strings.TrimSpace(string(nameData))
-	}
-	if target, err := os.Readlink(filepath.Join(dir, "device")); err == nil {
-		dev.Device = filepath.Base(target)
-	}
-	files, err := os.ReadDir(dir)
-	if err != nil {
-		return pwmFanDevice{}, false
-	}
-	for _, f := range files {
-		fname := f.Name()
-		// pwmN control files: bare pwm<digits> only (not pwm1_enable etc).
-		// Stored as-is: channel N in config space IS pwmN.
-		if rest, ok := strings.CutPrefix(fname, "pwm"); ok {
-			if n, err := strconv.Atoi(rest); err == nil {
-				dev.Channels = append(dev.Channels, n)
-				continue
-			}
-		}
-		// tempN_input temperature files.
-		if rest, ok := strings.CutPrefix(fname, "temp"); ok {
-			if base, suffix, ok := strings.Cut(rest, "_"); ok && suffix == "input" {
-				if n, err := strconv.Atoi(base); err == nil {
-					dev.Temps = append(dev.Temps, n)
-				}
-			}
-		}
-		// fanN_input tachometer files.
-		if rest, ok := strings.CutPrefix(fname, "fan"); ok {
-			if base, suffix, ok := strings.Cut(rest, "_"); ok && suffix == "input" {
-				if n, err := strconv.Atoi(base); err == nil {
-					dev.Fans = append(dev.Fans, n)
-				}
-			}
-		}
-	}
-	if len(dev.Channels) == 0 && len(dev.Temps) == 0 && len(dev.Fans) == 0 {
-		return pwmFanDevice{}, false
-	}
-	slices.Sort(dev.Channels)
-	slices.Sort(dev.Temps)
-	slices.Sort(dev.Fans)
-	if len(dev.Temps) > 0 {
-		dev.TempFile = fmt.Sprintf("temp%d_input", dev.Temps[0])
-	}
-	return dev, true
-}
-
 // listHwmon implements the --list-hwmon mode: a read-only listing of every
 // hwmon device exposing pwm channels or temperature inputs, in --list-gpus
 // style.
 func listHwmon() int {
-	devices := scanHwmonDevices("/sys/class/hwmon")
+	devices := scanHwmonDevices()
 	if len(devices) == 0 {
 		fmt.Println("No hwmon devices with pwm channels or temperature inputs found.")
 		return 0
@@ -2495,27 +2393,45 @@ func listHwmon() int {
 	return 0
 }
 
+// listPowerCap implements the --list-powercap mode. The agent enumerates
+// powercap itself; the daemon never builds a path.
+func listPowerCap() int {
+	payload, err := agent.do("powercap-list")
+	if err != nil {
+		fmt.Printf("No powercap domains found (%v).\n", err)
+		return 0
+	}
+	var domains []string
+	for _, d := range strings.Split(payload, ";") {
+		if d != "" {
+			domains = append(domains, d)
+		}
+	}
+	if len(domains) == 0 {
+		fmt.Println("No powercap domains found.")
+		return 0
+	}
+	fmt.Printf("Found %d powercap domain(s):\n", len(domains))
+	for _, d := range domains {
+		fmt.Printf("  powercap:%s\n", d)
+	}
+	fmt.Println("\nA fan's power: field takes one of these addresses (powercap:<domain>) to gate min-hold-w on its energy counter.")
+	return 0
+}
+
 // readHardwareUUIDs returns every visible NVIDIA device's UUID, or nil when
-// NVML is unavailable or no device exists: the UUID check is then skipped
-// (warned about) rather than fatal, so --read-config still previews on a
-// GPU-less machine.
+// no device exists or the agent reports an error: the UUID check is then
+// skipped (warned about) rather than fatal, so --read-config still previews on
+// a machine without NVML GPUs.
 func readHardwareUUIDs() []string {
-	var uuids []string
-	err := withNVML(func() error {
-		var err error
-		cards, err := collectUUIDs("")
-		if err != nil {
-			return err
-		}
-		uuids = make([]string, len(cards))
-		for i, card := range cards {
-			uuids[i] = card.UUID
-		}
-		return nil
-	})
+	cards, err := collectUUIDs("")
 	if err != nil {
 		log.Printf("WARN: %v; skipping UUID check.", err)
 		return nil
+	}
+	uuids := make([]string, len(cards))
+	for i, card := range cards {
+		uuids[i] = card.UUID
 	}
 	return uuids
 }
@@ -2537,7 +2453,7 @@ func readConfigPreview() int {
 	return 0
 }
 
-const usageText = `usage: curve-commander [--list-gpus | --list-hwmon | --write-config | --read-config | --test-mode]
+const usageText = `usage: curve-commander [--list-gpus | --list-hwmon | --list-powercap | --write-config | --read-config | --test-mode]
 
   (no flags)         run the daemon; reads config.yaml from the working directory
   --test-mode        interactive TUI to audition fan sound: every controllable
@@ -2548,13 +2464,17 @@ const usageText = `usage: curve-commander [--list-gpus | --list-hwmon | --write-
                      range, then exit.
   --list-hwmon       print every hwmon device under /sys/class/hwmon that
                      exposes pwm channels or temperature inputs, then exit.
+  --list-powercap    print every powercap (RAPL) domain under
+                     /sys/class/powercap: the addresses power: config fields
+                     take (powercap:<domain>), then exit.
   -w, --write-config print a fully commented template config.yaml to stdout
                      with one fans: entry per detected GPU and per pwm-
                      controlled hwmon device under /sys/class/hwmon, filled
                      in from this system; redirect it to a file, e.g. > config.yaml.
   --read-config      read a config from stdin, validate it and print a fan
                      curve preview per fans: entry; e.g. --read-config < config.yaml.
-  -h, --help         show this help`
+  -h, --help         show this help
+`
 
 // resolveCommand maps CLI arguments to what run() should do. Unknown arguments
 // are rejected so a typo fails loudly instead of silently starting the daemon.
@@ -2567,6 +2487,8 @@ func resolveCommand(args []string) string {
 		return "list-gpus"
 	case "--list-hwmon":
 		return "list-hwmon"
+	case "--list-powercap":
+		return "list-powercap"
 	case "-w", "--write-config":
 		return "write-config"
 	case "--read-config":
@@ -2602,15 +2524,15 @@ sensor-samples: 1
 
 # --- optional named sources: per-source smoothing or a power counter ---------
 # Only needed for a nickname or per-source behavior; any fan's source: can
-# instead be a bare address: gpu:<uuid> | <hwmon-name>[@<device>]:<filename> | /abs/path
+# instead be a bare address: gpu:<uuid> | <hwmon-name>[@<device>]:tempN_input
 # (@<device> is the bus address --list-hwmon prints; use it when several chips share a name)
 # sources:
 #   cpu:
 #     hwmon: k10temp               # device name: contents of /sys/class/hwmon/hwmon*/name (--list-hwmon shows name→dir)
 #     file: temp1_input            # temperature file in that device's dir
 #     # smoothing: median          # mean or median (default median)
-#     # power: /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj
-#                                 # cumulative energy counter gating min-hold-w
+#     # power: powercap:intel-rapl:0
+#                                 # RAPL energy counter gating min-hold-w (--list-powercap)
 
 # --- optional named curve graphs: the temp→% shape shared by many fans ------
 # curves:
@@ -2627,14 +2549,16 @@ sensor-samples: 1
 #     curve: scurve
 
 # --- optional card-level actions: behaviors that are not fan speed ----------
-# Keyed by NVML UUID; curve keys under gpus: are a validation error (they
-# belong on fans: items).
+# Keyed by NVML UUID.
 # gpus:
 #   - uuid: GPU-...
 #     # At or above this temperature the fans following this GPU go to 100%.
 #     # Clamped below the hardware shutdown threshold when NVML reports one.
 #     critical-temp: 88
-#     # Terminate all compute and graphics processes during emergency cooling.
+#     # Terminate compute and graphics processes during emergency cooling.
+#     # Only processes the daemon's user may signal: in --system mode the
+#     # daemon is unprivileged, so processes owned by other users survive
+#     # (each failed SIGTERM is logged as an ERROR).
 #     kill-processes: false
 #     # Power limit in watts; 0 leaves the card's limit untouched.
 #     limit-power: 0
@@ -2663,7 +2587,7 @@ sensor-samples: 1
 #       - source: gpu:GPU-...            # the GPU's temperature, its curve
 #         curve: step
 #         temperature-ranges: [...]      # tuned for how GPUs cook
-# A gpu: entry's inputs may also mix in hwmon/path sources the same way.
+# A gpu: entry's inputs may also mix in hwmon sources the same way.
 
 # Fans: one uniform item type. The gpu: entries drive all of one GPU's fans
 # and follow that card's temperature. An hwmon: item additionally requires
@@ -2773,17 +2697,12 @@ func renderConfigTemplate(cards []gpuCardInfo, hwmonFans []pwmFanDevice) string 
 // commented template config.yaml to stdout, with one entry per detected GPU
 // and per pwm-controlled hwmon device
 func writeConfigTemplate() int {
-	var cards []gpuCardInfo
-	err := withNVML(func() error {
-		var err error
-		cards, err = collectUUIDs("GPU-UNREADABLE")
-		return err
-	})
+	cards, err := collectUUIDs("GPU-UNREADABLE")
 	if err != nil {
 		log.Printf("WARN: %v; generating template without GPU entries.", err)
 		cards = nil
 	}
-	hwmonFans := findHwmonPWMDevices("/sys/class/hwmon")
+	hwmonFans := findHwmonPWMDevices()
 	if len(cards) == 0 && len(hwmonFans) == 0 {
 		log.Printf("FATAL: nothing manageable found: no NVIDIA devices and no pwm-controlled hwmon device under /sys/class/hwmon.")
 		return 1
@@ -2793,66 +2712,61 @@ func writeConfigTemplate() int {
 	return 0
 }
 
-// listGPUs implements the --list-gpus mode: a read-only summary of each GPU
+// listGPUs implements the --list-gpus mode: a read-only summary of each GPU,
+// read through the agent.
 func listGPUs() int {
-	if err := withNVML(listGPUGroup); err != nil {
+	countText, err := agent.do("list-gpus")
+	if err != nil {
 		log.Printf("FATAL: %v", err)
 		return 1
+	}
+	count, err := strconv.Atoi(countText)
+	if err != nil {
+		log.Printf("FATAL: agent reported a bad device count %q", countText)
+		return 1
+	}
+	if count == 0 {
+		fmt.Println("No NVIDIA devices found.")
+		return 0
+	}
+
+	fmt.Printf("Found %d NVIDIA device(s).\n", count)
+	for i := range count {
+		fmt.Println()
+		printGPUSummary(i)
 	}
 	return 0
 }
 
-// listGPUGroup prints the read-only summary of every visible GPU. Runs with
-// NVML already initialized (see withNVML).
-func listGPUGroup() error {
-	count, ret := nvml.DeviceGetCount()
-	if ret != nvml.SUCCESS {
-		return fmt.Errorf("unable to get NVIDIA device count: %v", nvml.ErrorString(ret))
-	}
-	if count == 0 {
-		fmt.Println("No NVIDIA devices found.")
-		return nil
-	}
-
-	fmt.Printf("Found %d NVIDIA device(s).\n", count)
-	for i := 0; i < count; i++ {
-		fmt.Println()
-		printGPUSummary(i)
-	}
-	return nil
-}
-
-// printGPUSummary prints the fields a config cares about for one GPU.
+// printGPUSummary prints the fields a config cares about for one GPU, each
+// read through the agent.
 func printGPUSummary(idx int) {
-	device, ret := nvml.DeviceGetHandleByIndex(idx)
-	if ret != nvml.SUCCESS {
-		fmt.Printf("GPU %d: unavailable (%s)\n", idx, nvml.ErrorString(ret))
+	uuid, name, fanCount, minMW, maxMW, curMW, err := gpuIdentity(idx)
+	if err != nil {
+		fmt.Printf("GPU %d: unavailable (%v)\n", idx, err)
 		return
 	}
-
-	name, ret := nvml.DeviceGetName(device)
-	if ret != nvml.SUCCESS {
-		name = fmt.Sprintf("<unknown: %s>", nvml.ErrorString(ret))
+	if name == "" {
+		name = "<unknown>"
 	}
 	fmt.Printf("GPU %d: %s\n", idx, name)
 
-	if uuid, ret := device.GetUUID(); ret == nvml.SUCCESS {
+	if uuid != "" {
 		fmt.Printf("  uuid:        %s\n", uuid)
 	} else {
-		fmt.Printf("  uuid:        unavailable (%s)\n", nvml.ErrorString(ret))
+		fmt.Printf("  uuid:        unavailable\n")
 	}
 
-	fanCount, ret := nvml.DeviceGetNumFans(device)
 	switch {
-	case ret != nvml.SUCCESS:
-		fmt.Printf("  fans:        unavailable (%s)\n", nvml.ErrorString(ret))
+	case fanCount < 0:
+		fmt.Printf("  fans:        unavailable\n")
 	case fanCount <= 0:
 		fmt.Println("  fans:        0 controllable")
 	default:
 		speeds := make([]string, fanCount)
-		for f := 0; f < fanCount; f++ {
-			if speed, ret := nvml.DeviceGetFanSpeed_v2(device, f); ret == nvml.SUCCESS {
-				speeds[f] = fmt.Sprintf("%d%%", speed)
+		for f := range fanCount {
+			if v, err := agent.do("gpu-fan-speed", strconv.Itoa(idx), strconv.Itoa(f)); err == nil {
+				speeds[f] = v + "%"
 			} else {
 				speeds[f] = "?"
 			}
@@ -2860,47 +2774,41 @@ func printGPUSummary(idx int) {
 		fmt.Printf("  fans:        %d controllable (current: %s)\n", fanCount, strings.Join(speeds, ", "))
 	}
 
-	if temp, ret := nvml.DeviceGetTemperature(device, nvml.TEMPERATURE_GPU); ret == nvml.SUCCESS {
-		fmt.Printf("  temperature: %d\u00b0C\n", temp)
+	if v, err := agent.do("gpu-temp", strconv.Itoa(idx)); err == nil {
+		fmt.Printf("  temperature: %s\u00b0C\n", v)
 	} else {
-		fmt.Printf("  temperature: unavailable (%s)\n", nvml.ErrorString(ret))
+		fmt.Printf("  temperature: unavailable (%v)\n", err)
 	}
 
-	// NVML reports the cumulative board energy counter in mJ; it resets when
-	// the driver reloads.
-	if e, ret := device.GetTotalEnergyConsumption(); ret == nvml.SUCCESS {
-		joules := float64(e) / 1000
-		fmt.Printf("  energy:      %.0f J (%.4f kWh) since driver load\n", joules, joules/3.6e6)
+	// The agent reports NVML's cumulative board energy counter in mJ; it
+	// resets when the driver reloads.
+	if v, err := agent.do("gpu-energy", strconv.Itoa(idx)); err == nil {
+		if mj, aerr := strconv.ParseUint(strings.TrimSpace(v), 10, 64); aerr == nil {
+			joules := float64(mj) / 1000
+			fmt.Printf("  energy:      %.0f J (%.4f kWh) since driver load\n", joules, joules/3.6e6)
+		} else {
+			fmt.Printf("  energy:      unavailable (%v)\n", aerr)
+		}
 	} else {
-		fmt.Printf("  energy:      unavailable (%s)\n", nvml.ErrorString(ret))
+		fmt.Printf("  energy:      unavailable (%v)\n", err)
 	}
 
-	minMW, maxMW, ret := nvml.DeviceGetPowerManagementLimitConstraints(device)
-	if ret != nvml.SUCCESS {
-		fmt.Printf("  power limit: unavailable (%s)\n", nvml.ErrorString(ret))
-		return
+	if minMW >= 0 {
+		current := ""
+		if curMW >= 0 {
+			current = fmt.Sprintf(" (current: %d W)", curMW/1000)
+		}
+		fmt.Printf("  power limit: %d-%d W supported%s\n", minMW/1000, maxMW/1000, current)
+	} else {
+		fmt.Printf("  power limit: unavailable\n")
 	}
-	current := ""
-	if cur, ret := nvml.DeviceGetPowerManagementLimit(device); ret == nvml.SUCCESS {
-		current = fmt.Sprintf(" (current: %d W)", cur/1000)
-	}
-	fmt.Printf("  power limit: %d-%d W supported%s\n", minMW/1000, maxMW/1000, current)
 }
 
 func run() int {
-	switch resolveCommand(os.Args[1:]) {
-	case "list-gpus":
-		return listGPUs()
-	case "list-hwmon":
-		return listHwmon()
-	case "write-config":
-		return writeConfigTemplate()
-	case "read-config":
-		return readConfigPreview()
-	case "test-mode":
-		return runTestMode()
+	cmd := resolveCommand(os.Args[1:])
+	switch cmd {
 	case "help":
-		fmt.Println(usageText)
+		fmt.Print(usageText)
 		return 0
 	case "unknown":
 		fmt.Fprintf(os.Stderr, "unknown argument %q\n\n%s\n", os.Args[1], usageText)
@@ -2909,14 +2817,48 @@ func run() int {
 
 	setupLogging()
 
+	// Every mode touches hardware, and this daemon never does: it dials the
+	// root agent and sends every read and write through it.
+	var err error
+	agent, err = dialAgent(agentSocketPath(), agentInitTimeout, agentInitRetryInterval)
+	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			log.Printf("FATAL: cannot connect to the hardware agent on %s: %v; run as a user that may connect to it (see the agent's --socket-user)", agentSocketPath(), err)
+		} else {
+			log.Printf("FATAL: unable to reach the hardware agent on %s: %v", agentSocketPath(), err)
+			log.Printf("FATAL: start the agent first, as root: curve-commander-agent")
+		}
+		return 1
+	}
+	defer agent.Close()
+
+	switch cmd {
+	case "list-gpus":
+		return listGPUs()
+	case "list-hwmon":
+		return listHwmon()
+	case "list-powercap":
+		return listPowerCap()
+	case "write-config":
+		return writeConfigTemplate()
+	case "read-config":
+		return readConfigPreview()
+	case "test-mode":
+		return runTestMode()
+	}
+
+	// "Logging setup complete" belongs to the long-running monitor only:
+	// one-shot modes speak in fmt.Printf and never log.
+	log.Println("INFO: Logging setup complete (journald).")
+
 	config, err := loadConfiguration("config.yaml")
 	if err != nil {
 		log.Printf("FATAL: %v", err)
 		return 1
 	}
 
-	// NVML is touched only when the config actually names GPUs: a hwmon-only
-	// config runs fine without a driver at all.
+	// GPU queries are only made when the config actually names GPUs: a
+	// hwmon-only config runs fine without a driver at all.
 	needNVML := len(config.GPUs) > 0
 	needHwmon := false
 	for _, spec := range config.sourceList {
@@ -2930,20 +2872,10 @@ func run() int {
 		}
 	}
 
-	var nvmlCleanup = func() {}
 	var fanCounts []int
 	var prevFanSpeeds [][]int
 	var hardwareUUIDs []string
 	if needNVML {
-		var cleanup func()
-		cleanup, err = initializeNVML()
-		if err != nil {
-			log.Printf("FATAL: %v", err)
-			return 1
-		}
-		nvmlCleanup = cleanup
-		defer nvmlCleanup()
-
 		_, fanCounts, prevFanSpeeds, hardwareUUIDs, err = initializeDevices()
 		if err != nil {
 			log.Printf("FATAL: %v", err)
@@ -2958,7 +2890,7 @@ func run() int {
 	}
 	var hwmonDirs map[string]string
 	if needHwmon {
-		hwmonDirs, err = resolveHwmonDirs("/sys/class/hwmon", hwmonNamesInConfig(config))
+		hwmonDirs, err = resolveHwmonDirs(hwmonNamesInConfig(config))
 		if err != nil {
 			log.Printf("FATAL: %v", err)
 			return 1
@@ -2998,11 +2930,11 @@ func run() int {
 			continue
 		}
 		if f.MinHoldS > 0 {
-			dedupedLog.logf("INFO: fans[%d]: speed decreases are held for at least %d second(s) after each raise.", i, f.MinHoldS)
+			dedupedLog.logf("INFO: %s: speed decreases are held for at least %d second(s) after each raise.", f.label(i), f.MinHoldS)
 		}
 		for j := range f.Inputs {
 			if f.Inputs[j].MinHoldW > 0 {
-				dedupedLog.logf("INFO: fans[%d] input source %q: speed decreases also require source power to drop at least %d W from the last raise.", i, f.Inputs[j].resolved.describe(), f.Inputs[j].MinHoldW)
+				dedupedLog.logf("INFO: %s input source %q: speed decreases also require source power to drop at least %d W from the last raise.", f.label(i), f.Inputs[j].resolved.describe(), f.Inputs[j].MinHoldW)
 			}
 		}
 	}
@@ -3039,12 +2971,12 @@ func run() int {
 		log.Printf("WARN: Received second signal %v during shutdown; attempting best-effort cleanup, then forcing exit.", sig)
 		// Best effort: restore fans to automatic control so the GPUs aren't left
 		// in MANUAL policy at the last commanded speed. Wait for any in-flight
-		// monitoring cycle to finish first, so no NVML call can race with
-		// nvml.Shutdown(). If the driver is wedged mid-call the lock is never
-		// released and we hang here, SIGKILL (kill -9) remains the only hard escape.
-		state.nvmlMu.Lock()
+		// monitoring cycle to finish first, so no hardware request is in flight
+		// when the fans are released. If the agent or driver is wedged mid-call
+		// the lock is never released and we hang here, SIGKILL (kill -9) remains
+		// the only hard escape.
+		state.agentMu.Lock()
 		resetFansToAuto(config, state)
-		nvmlCleanup()
 		os.Exit(1)
 	}()
 

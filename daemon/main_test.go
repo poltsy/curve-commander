@@ -83,7 +83,7 @@ func TestWriteConfigTemplateRoundTrip(t *testing.T) {
 // only devices that expose them: pwm1_enable/_mode/_freq are not channels,
 // temp-only devices are skipped, duplicate names collapse to the first.
 func TestFindHwmonPWMDevices_FakeTree(t *testing.T) {
-	dir := t.TempDir()
+	dir := useFakeHwmonRoot(t)
 	mk := func(dirname, name string, files ...string) {
 		sub := filepath.Join(dir, dirname)
 		if err := os.Mkdir(sub, 0o755); err != nil {
@@ -109,7 +109,7 @@ func TestFindHwmonPWMDevices_FakeTree(t *testing.T) {
 	// Duplicate name of hwmon0: collapsed to the first directory.
 	mk("hwmon3", "it8686_80060607", "pwm1")
 
-	devices := findHwmonPWMDevices(dir)
+	devices := findHwmonPWMDevices()
 	if len(devices) != 1 {
 		t.Fatalf("findHwmonPWMDevices = %+v, want exactly the one pwm device", devices)
 	}
@@ -127,14 +127,9 @@ func TestFindHwmonPWMDevices_FakeTree(t *testing.T) {
 		t.Errorf("Fans = %v, want sorted [1] from fan1_input", dev.Fans)
 	}
 
-	// A missing class path yields no devices, not a panic.
-	if got := findHwmonPWMDevices(filepath.Join(dir, "does-not-exist")); len(got) != 0 {
-		t.Errorf("findHwmonPWMDevices on a missing tree = %+v, want empty", got)
-	}
-
 	// scanHwmonDevices (the --list-hwmon view) is broader: every directory
 	// with pwm or temp files, in directory order, nameless included.
-	all := scanHwmonDevices(dir)
+	all := scanHwmonDevices()
 	if len(all) != 4 {
 		t.Fatalf("scanHwmonDevices = %+v, want all 4 device dirs", all)
 	}
@@ -146,6 +141,12 @@ func TestFindHwmonPWMDevices_FakeTree(t *testing.T) {
 	}
 	if all[2].Name != "" || len(all[2].Channels) != 1 {
 		t.Errorf("nameless pwm device scanned wrong: %+v", all[2])
+	}
+
+	// A missing class path yields no devices, not a panic.
+	setFakeHwmonRoot(t, filepath.Join(dir, "does-not-exist"))
+	if got := findHwmonPWMDevices(); len(got) != 0 {
+		t.Errorf("findHwmonPWMDevices on a missing tree = %+v, want empty", got)
 	}
 }
 
@@ -1081,7 +1082,7 @@ func TestSpeedHoldTracker_OscillationHoldsHighSpeed(t *testing.T) {
 	tracker := newSpeedHoldTracker([]int{3600}, 1, []int{1})
 	speed := 30
 	base := time.Now()
-	for cycle := 0; cycle < 20; cycle++ {
+	for cycle := range 20 {
 		temp := 30
 		if cycle%2 == 1 {
 			temp = 50
@@ -1098,7 +1099,7 @@ func TestSpeedHoldTracker_OscillationHoldsHighSpeed(t *testing.T) {
 	tracker2 := newSpeedHoldTracker([]int{60}, 1, []int{1})
 	speed = 30
 	var dropTimes []time.Time
-	for cycle := 0; cycle < 40; cycle++ {
+	for cycle := range 40 {
 		temp := 30
 		if cycle%2 == 1 {
 			temp = 50
@@ -1369,53 +1370,6 @@ fans:
 	}
 }
 
-func TestRetryNVMLInit_SuccessOnFirstTry(t *testing.T) {
-	calls := 0
-	ret := retryNVMLInit(func() nvml.Return {
-		calls++
-		return nvml.SUCCESS
-	}, time.Second, 10*time.Millisecond)
-	if ret != nvml.SUCCESS {
-		t.Errorf("ret = %v, want SUCCESS", ret)
-	}
-	if calls != 1 {
-		t.Errorf("calls = %d, want 1", calls)
-	}
-}
-
-func TestRetryNVMLInit_EventuallySucceeds(t *testing.T) {
-	calls := 0
-	ret := retryNVMLInit(func() nvml.Return {
-		calls++
-		if calls < 4 {
-			return nvml.ERROR_DRIVER_NOT_LOADED
-		}
-		return nvml.SUCCESS
-	}, 5*time.Second, 10*time.Millisecond)
-	if ret != nvml.SUCCESS {
-		t.Errorf("ret = %v, want SUCCESS", ret)
-	}
-	if calls != 4 {
-		t.Errorf("calls = %d, want 4", calls)
-	}
-}
-
-func TestRetryNVMLInit_GivesUpAfterTimeout(t *testing.T) {
-	calls := 0
-	ret := retryNVMLInit(func() nvml.Return {
-		calls++
-		return nvml.ERROR_DRIVER_NOT_LOADED
-	}, 150*time.Millisecond, 10*time.Millisecond)
-	if ret == nvml.SUCCESS {
-		t.Error("expected failure after timeout, got SUCCESS")
-	}
-	// Bounded work: with a 150ms timeout and 10ms interval we expect roughly
-	// timeout/interval attempts, not an endless stream.
-	if calls < 2 || calls > 50 {
-		t.Errorf("calls = %d, expected a bounded retry count", calls)
-	}
-}
-
 func TestLoadConfiguration_KillProcessesDefault(t *testing.T) {
 	content := `update-ms: 5
 gpus:
@@ -1483,7 +1437,7 @@ func TestLogDeduper_CapClearsTable(t *testing.T) {
 	log.SetOutput(&buf)
 
 	// Fill the table to its cap.
-	for i := 0; i < maxDedupEntries; i++ {
+	for i := range maxDedupEntries {
 		d.logf("msg %d", i)
 	}
 	// The clear fires only when a *new* key arrives at the cap: the seen-key
@@ -1775,9 +1729,7 @@ fans:
 }
 
 // An hwmon-driven fan tracking a gpu: source must show two separate facts:
-// the entry identity ("fan") and the source itself ("uuid"), while the old
-// single-mark layout printed "hwmon present" next to the gpu uuid, reading
-// as if the uuid had been checked.
+// the entry identity ("fan") and the source itself ("uuid").
 func TestRenderCurvePreview_SplitIdentityAndSourceMarks(t *testing.T) {
 	configPath := createTempConfig(t, `update-ms: 5
 fans:
@@ -1791,10 +1743,9 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	hwmonDirs := map[string]string{"fakechip": "/sys/class/hwmon/hwmon99"}
+	hwmonDirs := map[string]string{"fakechip": "hwmon99"}
 
 	// Source resolves: identity ✓ (fakechip in hwmonDirs), source ✓ (uuid present)
-	// as two marks, not one confusing juxtaposition.
 	out := renderCurvePreview(config, []string{"GPU-here"}, hwmonDirs)
 	if !strings.Contains(out, "fans[0] ✓ fan present gpu:GPU-here ✓ uuid present") {
 		t.Errorf("expected split identity/source marks:\n%s", out)
@@ -1823,47 +1774,11 @@ fans:
 	if err != nil {
 		t.Fatalf("loadConfiguration failed: %v", err)
 	}
-	hwmonDirs := map[string]string{"fakechip": "/sys/class/hwmon/hwmon99"}
+	hwmonDirs := map[string]string{"fakechip": "hwmon99"}
 
 	out := renderCurvePreview(config, []string{"GPU-here"}, hwmonDirs)
 	if !strings.Contains(out, "fans[0] ✓ fan present fakechip:temp1_input ✓ fakechip present") {
 		t.Errorf("expected split identity/source marks:\n%s", out)
-	}
-}
-
-// An absolute-path source gets a presence mark so a typo'd path is visible:
-// the file check is the only identity data it has, so it always marks.
-func TestRenderCurvePreview_PathSourceMark(t *testing.T) {
-	exists := filepath.Join(t.TempDir(), "temp1_input")
-	if err := os.WriteFile(exists, []byte("50000\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	configPath := createTempConfig(t, fmt.Sprintf(`update-ms: 5
-fans:
-  - channels: [1]
-    hwmon: fakechip
-    inputs:
-      - source: %s
-        curve: step
-        temperature-ranges:
-          - max: 100
-            fan: 50
-      - source: /no/such/temp1_input
-        curve: step
-        temperature-ranges:
-          - max: 100
-            fan: 50`, exists))
-	config, err := loadConfiguration(configPath)
-	if err != nil {
-		t.Fatalf("loadConfiguration failed: %v", err)
-	}
-
-	out := renderCurvePreview(config, nil, nil)
-	if !strings.Contains(out, exists+" ✓ file present") {
-		t.Errorf("expected ✓ for the existing path:\n%s", out)
-	}
-	if !strings.Contains(out, "/no/such/temp1_input ✗ file not found") {
-		t.Errorf("expected ✗ for the typo'd path:\n%s", out)
 	}
 }
 
@@ -2400,7 +2315,7 @@ func TestHardware_ReadQueriesAreSane(t *testing.T) {
 			t.Errorf("GPU %d: DeviceGetNumFans: %s", i, nvml.ErrorString(ret))
 			continue
 		}
-		for f := 0; f < fans; f++ {
+		for f := range fans {
 			speed, ret := nvml.DeviceGetFanSpeed_v2(device, f)
 			if ret != nvml.SUCCESS {
 				t.Errorf("GPU %d fan %d: DeviceGetFanSpeed_v2: %s", i, f, nvml.ErrorString(ret))
@@ -2531,17 +2446,17 @@ func TestParseSourceAddress(t *testing.T) {
 		uuid   string
 		hwmon  string
 		file   string
-		path   string
 		wantOK bool
 	}{
 		{ref: "gpu:GPU-abc", kind: sourceGPU, uuid: "GPU-abc", wantOK: true},
 		{ref: "k10temp:temp1_input", kind: sourceHwmon, hwmon: "k10temp", file: "temp1_input", wantOK: true},
-		{ref: "/sys/class/hwmon/hwmon0/temp1_input", kind: sourcePath, path: "/sys/class/hwmon/hwmon0/temp1_input", wantOK: true},
 		{ref: " gpu:GPU-abc ", kind: sourceGPU, uuid: "GPU-abc", wantOK: true}, // trimmed
 		{ref: "", wantOK: false},
-		{ref: "gpu:", wantOK: false},          // empty UUID
-		{ref: "gpu:  ", wantOK: false},        // empty UUID after trim
-		{ref: "bare-filename", wantOK: false}, // no context to resolve
+		{ref: "gpu:", wantOK: false},                                // empty UUID
+		{ref: "gpu:  ", wantOK: false},                              // empty UUID after trim
+		{ref: "bare-filename", wantOK: false},                       // no context to resolve
+		{ref: "/sys/class/hwmon/hwmon0/temp1_input", wantOK: false}, // absolute paths are gone
+		{ref: "powercap:intel-rapl:0", wantOK: false},               // belongs in a power: field
 		{ref: "jc42@6-0018:temp1_input", kind: sourceHwmon, hwmon: "jc42@6-0018", file: "temp1_input", wantOK: true}, // device discriminator
 		{ref: "a:b:c", kind: sourceHwmon, hwmon: "a:b", file: "c", wantOK: true},                                     // name that itself contains ":"
 		{ref: "a:b:c:d", wantOK: false},            // too many parts
@@ -2556,8 +2471,8 @@ func TestParseSourceAddress(t *testing.T) {
 				t.Errorf("parseSourceAddress(%q) error: %v", tt.ref, err)
 				continue
 			}
-			if spec.Kind != tt.kind || spec.GPUUUID != tt.uuid || spec.Hwmon != tt.hwmon || spec.File != tt.file || spec.Path != tt.path {
-				t.Errorf("parseSourceAddress(%q) = %+v, want kind=%v uuid=%q hwmon=%q file=%q path=%q", tt.ref, spec, tt.kind, tt.uuid, tt.hwmon, tt.file, tt.path)
+			if spec.Kind != tt.kind || spec.GPUUUID != tt.uuid || spec.Hwmon != tt.hwmon || spec.File != tt.file {
+				t.Errorf("parseSourceAddress(%q) = %+v, want kind=%v uuid=%q hwmon=%q file=%q", tt.ref, spec, tt.kind, tt.uuid, tt.hwmon, tt.file)
 			}
 			continue
 		}
@@ -2600,7 +2515,7 @@ sources:
     hwmon: k10temp
     file: temp1_input
     smoothing: mean
-    power: /sys/class/hwmon/hwmon1/power1_energy
+    power: powercap:intel-rapl:0
 fans:
   - hwmon: it8686
     channels: [1]
@@ -2653,13 +2568,13 @@ func TestLoadConfiguration_SourceDedupe(t *testing.T) {
 fans:
   - hwmon: it8686
     channels: [1]
-    source: /sys/class/hwmon/hwmon1/temp1_input
+    source: k10temp:temp1_input
     temperature-ranges:
       - max: 100
         fan: 50
   - hwmon: it8686
     channels: [2]
-    source: /sys/class/hwmon/hwmon1/temp1_input
+    source: k10temp:temp1_input
     temperature-ranges:
       - max: 100
         fan: 50`)
@@ -2679,13 +2594,13 @@ fans:
 fans:
   - hwmon: it8686
     channels: [1]
-    source: /sys/class/hwmon/hwmon1/temp1_input
+    source: k10temp:temp1_input
     temperature-ranges:
       - max: 100
         fan: 50
   - hwmon: nct6798
     channels: [1]
-    source: /sys/class/hwmon/hwmon2/temp1_input
+    source: nct6798:temp1_input
     temperature-ranges:
       - max: 100
         fan: 50`)
@@ -2779,7 +2694,7 @@ sources:
   cpu:
     hwmon: k10temp
     file: temp1_input
-    power: /sys/class/powercap/intel-rapl/intel-rapl:0/energy_uj
+    power: powercap:intel-rapl:0
 fans:
   - hwmon: it8686_80060607
     channels: [1]
@@ -2803,27 +2718,31 @@ fans:
 	}
 }
 
-func TestReadIntFileAndSampleReadings(t *testing.T) {
-	dir := t.TempDir()
-	tempPath := filepath.Join(dir, "temp1_input")
+func TestAgentIntAndSampleReadings(t *testing.T) {
+	dir := useFakeHwmonRoot(t)
+	devDir := filepath.Join(dir, "hwmon0")
+	if err := os.Mkdir(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tempPath := filepath.Join(devDir, "temp1_input")
 	if err := os.WriteFile(tempPath, []byte("51250\n"), 0o644); err != nil {
 		t.Fatalf("writing fake sysfs file: %v", err)
 	}
-	got, err := readIntFile(tempPath)
+	got, err := agentInt("hwmon-temp", "hwmon0", "1")
 	if err != nil || got != 51250 {
-		t.Errorf("readIntFile = (%d, %v), want (51250, nil)", got, err)
+		t.Errorf("agentInt(hwmon-temp) = (%d, %v), want (51250, nil)", got, err)
 	}
 
 	// Non-integer content is an error, not a silent zero.
-	badPath := filepath.Join(dir, "bad")
+	badPath := filepath.Join(devDir, "pwm1")
 	if err := os.WriteFile(badPath, []byte("not-a-number\n"), 0o644); err != nil {
 		t.Fatalf("writing fake sysfs file: %v", err)
 	}
-	if _, err := readIntFile(badPath); err == nil {
-		t.Errorf("readIntFile on garbage content should fail")
+	if _, err := agentInt("hwmon-pwm", "hwmon0", "1"); err == nil {
+		t.Errorf("agentInt on garbage content should fail")
 	}
-	if _, err := readIntFile(filepath.Join(dir, "missing")); err == nil {
-		t.Errorf("readIntFile on a missing file should fail")
+	if _, err := agentInt("hwmon-temp", "hwmon-missing", "1"); err == nil {
+		t.Errorf("agentInt on a missing device should fail")
 	}
 
 	// sampleReadings drops implausible readings before they reach the
@@ -2856,19 +2775,22 @@ func TestReadIntFileAndSampleReadings(t *testing.T) {
 // take ~1.2s; concurrent takes ~150ms.
 func TestSampleAllSourcesIsConcurrent(t *testing.T) {
 	const sources, samples, windowMs = 8, 4, 200
-	dir := t.TempDir()
+	dir := useFakeHwmonRoot(t)
 	config := Config{TimeToUpdate: windowMs, SensorSamples: samples}
 	config.sourceList = make([]SourceSpec, sources+1) // row 0 is the dummy
 	for row := 1; row <= sources; row++ {
-		path := filepath.Join(dir, fmt.Sprintf("temp%d_input", row))
-		if err := os.WriteFile(path, []byte("50000\n"), 0o644); err != nil {
+		devDir := filepath.Join(dir, fmt.Sprintf("hwmon%d", row))
+		if err := os.Mkdir(devDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(devDir, "temp1_input"), []byte("50000\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		config.sourceList[row] = SourceSpec{Kind: sourceHwmon}
 	}
 	s := newDaemonState(config, nil, nil)
 	for row := 1; row <= sources; row++ {
-		s.sources[row].path = filepath.Join(dir, fmt.Sprintf("temp%d_input", row))
+		s.sources[row] = sourceRuntime{devIdx: -1, hwmonDir: fmt.Sprintf("hwmon%d", row), tempN: 1}
 	}
 	start := time.Now()
 	temps, sampled := sampleAllSources(config, s)
@@ -2980,7 +2902,7 @@ sources:
   cputemp:
     hwmon: k10temp
     file: temp1_input
-    power: /sys/class/hwmon/hwmon1/power1_energy
+    power: powercap:intel-rapl:0
 fans:
   - hwmon: it8686
     channels: [1]
@@ -3037,19 +2959,23 @@ func TestCounterPowerW(t *testing.T) {
 // missing enable file as "no manual-mode gate", not a failure. A dangling
 // symlink reproduces the ENOENT a plain tmpdir would mask by creating the file.
 func TestWriteSysfsChannel_ToleratesMissingEnableFile(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Symlink(filepath.Join(dir, "no-such-dir", "pwm1_enable"), filepath.Join(dir, "pwm1_enable")); err != nil {
+	root := useFakeHwmonRoot(t)
+	devDir := filepath.Join(root, "hwmon0")
+	if err := os.MkdirAll(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "no-such-dir", "pwm1_enable"), filepath.Join(devDir, "pwm1_enable")); err != nil {
 		t.Fatal(err)
 	}
 	f := &FanConfig{
-		sysfsDir:      dir,
+		hwmonDir:      "hwmon0",
 		pwmEnableMemo: []int{-1}, // enable file absent: nothing to restore
 		pwmManualSet:  make([]bool, 1),
 	}
 	if err := f.writeSysfsChannel(0, 50); err != nil {
 		t.Fatalf("writeSysfsChannel with missing enable file: %v", err)
 	}
-	if got, err := readIntFile(filepath.Join(dir, "pwm1")); err != nil || got != 128 {
+	if got, err := agentInt("hwmon-pwm", "hwmon0", "1"); err != nil || got != 128 {
 		t.Errorf("pwm1 after 50%% = (%d, %v), want 128", got, err)
 	}
 	// Restore is a no-op when there was no startup enable value to put back.
@@ -3057,9 +2983,14 @@ func TestWriteSysfsChannel_ToleratesMissingEnableFile(t *testing.T) {
 }
 
 func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
-	dir := t.TempDir()
+	root := useFakeHwmonRoot(t)
+	for _, name := range []string{"hwmon0", "hwmon1", "hwmon2"} {
+		if err := os.Mkdir(filepath.Join(root, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	f := &FanConfig{
-		sysfsDir:      dir,
+		hwmonDir:      "hwmon0",
 		pwmEnableMemo: []int{2}, // startup value: firmware control
 		pwmManualSet:  make([]bool, 1),
 	}
@@ -3071,19 +3002,19 @@ func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 		if err := f.writeSysfsChannel(0, tt.pct); err != nil {
 			t.Fatalf("writeSysfsChannel(%d): %v", tt.pct, err)
 		}
-		got, err := readIntFile(filepath.Join(dir, "pwm1"))
+		got, err := agentInt("hwmon-pwm", "hwmon0", "1")
 		if err != nil || got != tt.want {
 			t.Errorf("pwm1 after %d%% = (%d, %v), want %d", tt.pct, got, err, tt.want)
 		}
 	}
 	// The first write flipped the channel to manual, and only once.
-	if got, err := readIntFile(filepath.Join(dir, "pwm1_enable")); err != nil || got != 1 {
+	if got, err := agentInt("hwmon-pwm-enable", "hwmon0", "1"); err != nil || got != 1 {
 		t.Errorf("pwm1_enable = (%d, %v), want 1", got, err)
 	}
 
 	// Restore puts the memoized startup value back, undoing the flip.
 	f.restoreSysfsEnable()
-	if got, err := readIntFile(filepath.Join(dir, "pwm1_enable")); err != nil || got != 2 {
+	if got, err := agentInt("hwmon-pwm-enable", "hwmon0", "1"); err != nil || got != 2 {
 		t.Errorf("pwm1_enable after restore = (%d, %v), want 2", got, err)
 	}
 
@@ -3091,7 +3022,7 @@ func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 	// firmware mode, the next write must re-flip enable to manual, or the
 	// pwm write lands on a firmware-mode channel (-EBUSY in a real driver).
 	f3 := &FanConfig{
-		sysfsDir:      t.TempDir(),
+		hwmonDir:      "hwmon1",
 		pwmEnableMemo: []int{0}, // firmware control at startup
 		pwmManualSet:  make([]bool, 1),
 	}
@@ -3099,7 +3030,7 @@ func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 		t.Fatalf("writeSysfsChannel: %v", err)
 	}
 	f3.restoreSysfsEnable()
-	if got, err := readIntFile(filepath.Join(f3.sysfsDir, "pwm1_enable")); err != nil || got != 0 {
+	if got, err := agentInt("hwmon-pwm-enable", "hwmon1", "1"); err != nil || got != 0 {
 		t.Errorf("pwm1_enable after restore = (%d, %v), want 0", got, err)
 	}
 	if f3.pwmManualSet[0] {
@@ -3108,19 +3039,18 @@ func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 	if err := f3.writeSysfsChannel(0, 100); err != nil {
 		t.Fatalf("writeSysfsChannel after resume: %v", err)
 	}
-	if got, err := readIntFile(filepath.Join(f3.sysfsDir, "pwm1_enable")); err != nil || got != 1 {
+	if got, err := agentInt("hwmon-pwm-enable", "hwmon1", "1"); err != nil || got != 1 {
 		t.Errorf("pwm1_enable after resume = (%d, %v), want 1", got, err)
 	}
 
 	// A memo of 1 (already manual at startup) means nothing to restore: the
 	// file must not be touched by the restore.
-	dir2 := t.TempDir()
-	f2 := &FanConfig{sysfsDir: dir2, pwmEnableMemo: []int{1}, pwmManualSet: make([]bool, 1)}
+	f2 := &FanConfig{hwmonDir: "hwmon2", pwmEnableMemo: []int{1}, pwmManualSet: make([]bool, 1)}
 	if err := f2.writeSysfsChannel(0, 100); err != nil {
 		t.Fatalf("writeSysfsChannel: %v", err)
 	}
 	f2.restoreSysfsEnable() // memo 1: nothing to restore, file keeps the 1
-	if got, err := readIntFile(filepath.Join(dir2, "pwm1_enable")); err != nil || got != 1 {
+	if got, err := agentInt("hwmon-pwm-enable", "hwmon2", "1"); err != nil || got != 1 {
 		t.Errorf("pwm1_enable after restore with memo 1 = (%d, %v), want unchanged 1", got, err)
 	}
 }
@@ -3129,7 +3059,7 @@ func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 // resolved temperature source is a gpu.
 func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
 	// Fake /sys/class/hwmon tree: the fan's source reads 95°C.
-	fakeClass := t.TempDir()
+	fakeClass := useFakeHwmonRoot(t)
 	devDir := filepath.Join(fakeClass, "hwmon0")
 	if err := os.Mkdir(devDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -3145,7 +3075,7 @@ func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hwmonDirs, err := resolveHwmonDirs(fakeClass, hwmonNamesInConfig(config))
+	hwmonDirs, err := resolveHwmonDirs(hwmonNamesInConfig(config))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3162,7 +3092,7 @@ func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
 
 	// 95°C lands in the last (unbounded) range at 70%: (70*255+50)/100 = 179
 	// on the driver's 0-255 contract (rounded to nearest). Emergency = 255.
-	got, err := readIntFile(filepath.Join(devDir, "pwm1"))
+	got, err := agentInt("hwmon-pwm", "hwmon0", "1")
 	if err != nil {
 		t.Fatalf("reading pwm1: %v", err)
 	}
@@ -3171,11 +3101,51 @@ func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
 	}
 }
 
+// The optional name: key labels the fan in the logs instead of the
+// positional fans[i] tag.
+func TestNamedFanLabelsTheLogs(t *testing.T) {
+	fakeClass := useFakeHwmonRoot(t)
+	devDir := filepath.Join(fakeClass, "hwmon0")
+	if err := os.Mkdir(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{"name": "it8686_80060607", "temp1_input": "50000"} {
+		if err := os.WriteFile(filepath.Join(devDir, name), []byte(content+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\nsensor-samples: 1\nfans:\n  - name: sys-fan\n    hwmon: it8686_80060607\n    channels: [1]\n    source: it8686_80060607:temp1_input\n    temperature-ranges:\n      - max: 60\n        fan: 50\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hwmonDirs, err := resolveHwmonDirs(hwmonNamesInConfig(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveFanRows(&config, nil, hwmonDirs, nil)
+	if config.Fans[0].disabled {
+		t.Fatal("the named fan should be enabled against the fake tree")
+	}
+	state := newDaemonState(config, nil, nil)
+	wireSourceRuntimes(config, state, nil, hwmonDirs)
+
+	out := captureLogOutput(t, func() {
+		processDevices(config, state, false)
+	})
+	if !strings.Contains(out, "Updated sys-fan channel ") {
+		t.Errorf("the name: key did not label the log line:\n%s", out)
+	}
+	if strings.Contains(out, "Updated fans[0]") {
+		t.Errorf("the positional fans[0] tag was used despite name::\n%s", out)
+	}
+}
+
 func TestProcessDevices_InputsMixRunsMaxOfInputs(t *testing.T) {
 	// One fan, two hwmon temperature sources, each input with its own curve:
 	// the fan channel runs the higher percentage of the two, and follows it as
 	// the hotter source changes.
-	fakeClass := t.TempDir()
+	fakeClass := useFakeHwmonRoot(t)
 	mk := func(dirname, name string, temp int) {
 		devDir := filepath.Join(fakeClass, dirname)
 		if err := os.Mkdir(devDir, 0o755); err != nil {
@@ -3213,7 +3183,7 @@ fans:
 	if err != nil {
 		t.Fatal(err)
 	}
-	hwmonDirs, err := resolveHwmonDirs(fakeClass, hwmonNamesInConfig(config))
+	hwmonDirs, err := resolveHwmonDirs(hwmonNamesInConfig(config))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -3226,7 +3196,7 @@ fans:
 
 	// 30°C maps to 20%, 90°C to 60%: max is 60% = 153 on the 0-255 contract.
 	captureLogOutput(t, func() { processDevices(config, state, false) })
-	if got, err := readIntFile(filepath.Join(fakeClass, "hwmon0", "pwm1")); err != nil {
+	if got, err := agentInt("hwmon-pwm", "hwmon0", "1"); err != nil {
 		t.Fatalf("reading pwm1: %v", err)
 	} else if got != 153 {
 		t.Errorf("pwm1 = %d, want 153 (60%%, the hotter input)", got)
@@ -3237,7 +3207,7 @@ fans:
 		t.Fatal(err)
 	}
 	captureLogOutput(t, func() { processDevices(config, state, false) })
-	if got, err := readIntFile(filepath.Join(fakeClass, "hwmon0", "pwm1")); err != nil {
+	if got, err := agentInt("hwmon-pwm", "hwmon0", "1"); err != nil {
 		t.Fatalf("reading pwm1: %v", err)
 	} else if got != 204 {
 		t.Errorf("pwm1 = %d, want 204 (80%%, the hotter input)", got)
@@ -3260,7 +3230,7 @@ func TestLoadConfiguration_HwmonChannelsAreOneBased(t *testing.T) {
 // Duplicate hwmon names are warned about only when the config references the
 // name; unused system duplicates are noise.
 func TestResolveHwmonDirs_DupWarnOnlyForUsedName(t *testing.T) {
-	dir := t.TempDir()
+	dir := useFakeHwmonRoot(t)
 	for _, hw := range []string{"hwmon0", "hwmon1"} {
 		sub := filepath.Join(dir, hw)
 		if err := os.Mkdir(sub, 0o755); err != nil {
@@ -3275,14 +3245,14 @@ func TestResolveHwmonDirs_DupWarnOnlyForUsedName(t *testing.T) {
 	log.SetOutput(&buf)
 	defer log.SetOutput(old)
 
-	if _, err := resolveHwmonDirs(dir, nil); err != nil {
+	if _, err := resolveHwmonDirs(nil); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(buf.String(), "duplicate") {
 		t.Fatalf("unused duplicate warned about:\n%s", buf.String())
 	}
 	buf.Reset()
-	if _, err := resolveHwmonDirs(dir, map[string]bool{"dup": true}); err != nil {
+	if _, err := resolveHwmonDirs(map[string]bool{"dup": true}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(buf.String(), "duplicate") {
@@ -3291,7 +3261,7 @@ func TestResolveHwmonDirs_DupWarnOnlyForUsedName(t *testing.T) {
 }
 
 func TestResolveHwmonDirs_FakeTree(t *testing.T) {
-	dir := t.TempDir()
+	dir := useFakeHwmonRoot(t)
 	mk := func(dirname, content string) {
 		sub := filepath.Join(dir, dirname)
 		if err := os.Mkdir(sub, 0o755); err != nil {
@@ -3315,7 +3285,7 @@ func TestResolveHwmonDirs_FakeTree(t *testing.T) {
 		}
 	}
 
-	dirs, err := resolveHwmonDirs(dir, nil)
+	dirs, err := resolveHwmonDirs(nil)
 	if err != nil {
 		t.Fatalf("resolveHwmonDirs: %v", err)
 	}
@@ -3323,45 +3293,29 @@ func TestResolveHwmonDirs_FakeTree(t *testing.T) {
 	if len(dirs) != 5 {
 		t.Fatalf("resolveHwmonDirs = %v, want 2 bare names + 3 device keys", dirs)
 	}
-	if got := dirs["it8686_80060607@6-0018"]; got != filepath.Join(dir, "hwmon0") {
-		t.Errorf("it8686_80060607@6-0018 -> %q, want %q", got, filepath.Join(dir, "hwmon0"))
+	if got := dirs["it8686_80060607@6-0018"]; got != "hwmon0" {
+		t.Errorf("it8686_80060607@6-0018 -> %q, want %q", got, "hwmon0")
 	}
-	if got := dirs["it8686_80060607@6-0019"]; got != filepath.Join(dir, "hwmon2") {
-		t.Errorf("it8686_80060607@6-0019 -> %q, want %q", got, filepath.Join(dir, "hwmon2"))
+	if got := dirs["it8686_80060607@6-0019"]; got != "hwmon2" {
+		t.Errorf("it8686_80060607@6-0019 -> %q, want %q", got, "hwmon2")
 	}
-	if got := dirs["nvme@nvme1"]; got != filepath.Join(dir, "hwmon1") {
-		t.Errorf("nvme@nvme1 -> %q, want %q", got, filepath.Join(dir, "hwmon1"))
+	if got := dirs["nvme@nvme1"]; got != "hwmon1" {
+		t.Errorf("nvme@nvme1 -> %q, want %q", got, "hwmon1")
 	}
-	if got := dirs["it8686_80060607"]; got != filepath.Join(dir, "hwmon0") {
+	if got := dirs["it8686_80060607"]; got != "hwmon0" {
 		t.Errorf("it8686_80060607 -> %q, want the first match %q", got, filepath.Join(dir, "hwmon0"))
 	}
-	if got := dirs["nvme"]; got != filepath.Join(dir, "hwmon1") {
-		t.Errorf("nvme -> %q, want %q", got, filepath.Join(dir, "hwmon1"))
+	if got := dirs["nvme"]; got != "hwmon1" {
+		t.Errorf("nvme -> %q, want %q", got, "hwmon1")
 	}
 
 	// A missing class path yields an empty map, not an error.
-	dirs, err = resolveHwmonDirs(filepath.Join(dir, "does-not-exist"), nil)
+	setFakeHwmonRoot(t, filepath.Join(dir, "does-not-exist"))
+	dirs, err = resolveHwmonDirs(nil)
 	if err != nil {
 		t.Errorf("resolveHwmonDirs on a missing tree: %v", err)
 	}
 	if len(dirs) != 0 {
 		t.Errorf("resolveHwmonDirs on a missing tree = %v, want empty", dirs)
-	}
-}
-
-func TestLoadConfiguration_CurveKeysUnderGpusRejected(t *testing.T) {
-	// The old shape (curve keys under gpus:) must fail loudly, not silently
-	// lose its fan control.
-	for _, key := range []string{"temperature-ranges", "curve", "min-fan-speed"} {
-		configPath := createTempConfig(t, fmt.Sprintf(`update-ms: 5
-gpus:
-  - uuid: GPU-test-0001
-    %s: %s
-`, key, map[string]string{"temperature-ranges": "", "curve": "step", "min-fan-speed": "20"}[key]))
-		if _, err := loadConfiguration(configPath); err == nil {
-			t.Errorf("gpus: entry with %q should be rejected", key)
-		} else if !strings.Contains(err.Error(), key) {
-			t.Errorf("error should name the offending key %q: %v", key, err)
-		}
 	}
 }

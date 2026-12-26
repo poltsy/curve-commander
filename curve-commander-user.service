@@ -1,0 +1,20 @@
+# User-level variant of the daemon unit: installed into
+# ~/.config/systemd/user/curve-commander-user.service for the calling user
+# (service_install.sh does this when --system is not given). Same daemon
+# binary and config as the system unit, but runs inside the user's own
+# systemd manager, so it needs lingering to survive logout.
+[Unit]
+Description=CurveCommander - fan speed manager (NVML + hwmon)
+# Give up after 3 quick failures
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/curve-commander
+WorkingDirectory=/etc/curve-commander
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

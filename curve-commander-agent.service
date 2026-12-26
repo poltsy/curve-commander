@@ -1,0 +1,17 @@
+[Unit]
+Description=CurveCommander - root hardware agent (NVML/hwmon access)
+# Give up after 3 quick failures
+StartLimitIntervalSec=120
+StartLimitBurst=3
+
+[Service]
+Type=simple
+# The agent restricts its socket at startup; keep the umask tight so the
+# window between listen and restrict never exposes a looser socket.
+UMask=0077
+ExecStart=/usr/local/bin/curve-commander-agent
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
