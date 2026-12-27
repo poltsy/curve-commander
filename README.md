@@ -127,6 +127,8 @@ Stops and removes the installed units (agent and whichever daemon mode is presen
 
 ## Configuration
 
+The daemon reads `config.yaml` from its working directory at startup and hot-reloads it on `SIGHUP` (`systemctl reload curve-commander`, or `kill -HUP <pid>`). If the new config fails validation, an error is logged and the old config is kept running.
+
 ### Fields
 
 Use `curve-commander --write-config > config.yaml` to generate a config with all detected GPUs and hwmon pwm controls.

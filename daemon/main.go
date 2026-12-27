@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"text/template"
 	"time"
@@ -2121,12 +2122,226 @@ func (f *FanConfig) releaseSysfsChannel(channel int) error {
 	return nil
 }
 
-func runMonitoringLoop(config Config, s *daemonState, stopChan <-chan struct{}) {
+// fleet is the daemon's live pair: the current validated config and the
+// runtime state sized from it. A hot reload swaps one in for another between
+// monitoring cycles; consumers hold one fleet pointer per cycle.
+type fleet struct {
+	config Config
+	state  *daemonState
+}
+
+// hotReloadConfig re-reads the config file and swaps the live fleet. Any
+// failure keeps the previous fleet running.
+func hotReloadConfig(configPath string, live *atomic.Pointer[fleet]) {
+	data, err := os.ReadFile(configPath)
+	if err != nil {
+		log.Printf("ERROR: SIGHUP reload: reading %s: %v; keeping the previous config.", configPath, err)
+		return
+	}
+	f, err := bringUp(data, live.Load())
+	if err != nil {
+		log.Printf("ERROR: SIGHUP reload rejected: %v; keeping the previous config.", err)
+		return
+	}
+	live.Store(f)
+	log.Println("INFO: Configuration hot-reloaded (SIGHUP); live from the next cycle.")
+}
+
+// bringUp turns raw config bytes into a live fleet: parse and validate,
+// resolve every fan row's hardware identity, size the runtime state, wire the
+// source runtimes, seed previous speeds from the hardware and apply power
+// limits. prev is the fleet being replaced, nil on first startup; when
+// non-nil, bringUp carries the previous fleet's irreplaceable runtime state
+// over (see carryOverPwmEnableMemo and the killAttempts handoff). On any
+// error nothing is swapped and prev keeps running.
+func bringUp(data []byte, prev *fleet) (*fleet, error) {
+	config, err := parseConfig(data)
+	if err != nil {
+		return nil, err
+	}
+
+	// GPU queries are only made when the config actually names GPUs: a
+	// hwmon-only config runs fine without a driver at all.
+	needNVML := len(config.GPUs) > 0
+	for _, spec := range config.sourceList {
+		if spec.Kind == sourceGPU {
+			needNVML = true
+		}
+	}
+	needHwmon := false
+	for _, f := range config.Fans {
+		if f.Hwmon != nil {
+			needHwmon = true
+		}
+	}
+
+	var fanCounts []int
+	var nvmlPrevSpeeds [][]int
+	var hardwareUUIDs []string
+	if needNVML {
+		_, fanCounts, nvmlPrevSpeeds, hardwareUUIDs, err = initializeDevices()
+		if err != nil {
+			return nil, err
+		}
+	}
+	managedByIndex := managedByUUID(config.GPUs, hardwareUUIDs)
+	for i, j := range managedByIndex {
+		if j >= 0 && hardwareUUIDs[i] != "" {
+			log.Printf("INFO: GPU %d (%s) is managed as gpus[%d] in the config.", i, hardwareUUIDs[i], j)
+		}
+	}
+	var hwmonDirs map[string]string
+	if needHwmon {
+		hwmonDirs, err = resolveHwmonDirs(hwmonNamesInConfig(config))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	// Resolve each fans: entry's runtime identity; unresolvable entries are
+	// disabled with a warning, never fatal on their own.
+	uuidIdx := uuidIndexMap(hardwareUUIDs)
+	resolveFanRows(&config, uuidIdx, hwmonDirs, fanCounts)
+	carryOverPwmEnableMemo(prev, &config)
+
+	state := newDaemonState(config, managedByIndex, fanCounts)
+	if prev != nil {
+		// PID-keyed and config-independent: the SIGTERM→SIGKILL escalation
+		// state must survive a reload, or a still-running emergency would be
+		// signalled from scratch.
+		state.killAttempts = prev.state.killAttempts
+	}
+	// Reconcile first: it fills in ShutdownTemp, which wireSourceRuntimes
+	// copies as the gpu sources' plausibility ceiling.
+	reconcileCriticalTemp(&config, state)
+	wireSourceRuntimes(config, state, uuidIdx, hwmonDirs)
+
+	// Seed previous speeds from the hardware so step-mode range inference and
+	// the hold gates start from reality, not from -1.
+	seedGpuPrevSpeeds(&config, state, nvmlPrevSpeeds)
+	seedHwmonPrevSpeeds(&config, state)
+
+	applyPowerLimit(config, state)
+
+	for i := range config.Fans {
+		f := &config.Fans[i]
+		if f.disabled {
+			continue
+		}
+		if f.MinHoldS > 0 {
+			dedupedLog.logf("INFO: %s: speed decreases are held for at least %d second(s) after each raise.", f.label(i), f.MinHoldS)
+		}
+		for j := range f.Inputs {
+			if f.Inputs[j].MinHoldW > 0 {
+				dedupedLog.logf("INFO: %s input source %q: speed decreases also require source power to drop at least %d W from the last raise.", f.label(i), f.Inputs[j].resolved.describe(), f.Inputs[j].MinHoldW)
+			}
+		}
+	}
+
+	// Only fatal when nothing at all is manageable: no enabled fan entry and no
+	// matched card action. A reload rejects such a config and keeps the old one.
+	enabledFans := 0
+	for _, f := range config.Fans {
+		if !f.disabled {
+			enabledFans++
+		}
+	}
+	matchedCards := 0
+	for _, j := range state.managedByIndex {
+		if j >= 0 {
+			matchedCards++
+		}
+	}
+	if enabledFans == 0 && matchedCards == 0 {
+		return nil, errors.New("nothing is manageable: every fans: entry is disabled and no gpus: card action matches a device on this system")
+	}
+	return &fleet{config: config, state: state}, nil
+}
+
+// carryOverPwmEnableMemo restores the startup pwm-enable values memoized on
+// the previous fleet's hwmon rows onto the new config's rows, matched per
+// physical pwmN file. Without this a reload would re-read the enable file
+// after the daemon itself flipped channels to manual (1), memo the manual
+// value as the startup value, and leave the channels manual after shutdown
+// instead of restoring firmware control.
+func carryOverPwmEnableMemo(prev *fleet, config *Config) {
+	if prev == nil {
+		return
+	}
+	type memoEntry struct {
+		enable int
+		manual bool
+	}
+	byFile := make(map[string]map[int]memoEntry)
+	for i := range prev.config.Fans {
+		f := &prev.config.Fans[i]
+		if f.Hwmon == nil || f.hwmonDir == "" || f.pwmEnableMemo == nil {
+			continue
+		}
+		for c := range f.pwmEnableMemo {
+			if byFile[f.hwmonDir] == nil {
+				byFile[f.hwmonDir] = make(map[int]memoEntry)
+			}
+			byFile[f.hwmonDir][f.pwmFileN(c)] = memoEntry{f.pwmEnableMemo[c], f.pwmManualSet[c]}
+		}
+	}
+	for i := range config.Fans {
+		f := &config.Fans[i]
+		if f.Hwmon == nil || f.hwmonDir == "" || f.pwmEnableMemo == nil {
+			continue
+		}
+		for c := range f.pwmEnableMemo {
+			if m, ok := byFile[f.hwmonDir][f.pwmFileN(c)]; ok {
+				f.pwmEnableMemo[c] = m.enable
+				f.pwmManualSet[c] = m.manual
+			}
+		}
+	}
+}
+
+// seedGpuPrevSpeeds copies NVML's current fan speeds into the previous-speed
+// state of gpu-backed rows, so step-mode range inference and the hold gates
+// start from reality, not from -1.
+func seedGpuPrevSpeeds(config *Config, s *daemonState, nvmlPrev [][]int) {
+	for i := range config.Fans {
+		f := &config.Fans[i]
+		if f.disabled || f.hwIdx < 0 || f.hwIdx >= len(nvmlPrev) {
+			continue
+		}
+		for c := range s.prevFanSpeeds[i] {
+			if nvmlIdx := f.nvmlChan(c); nvmlIdx >= 0 && nvmlIdx < len(nvmlPrev[f.hwIdx]) {
+				s.prevFanSpeeds[i][c] = nvmlPrev[f.hwIdx][nvmlIdx]
+			}
+		}
+	}
+}
+
+// seedHwmonPrevSpeeds reads each hwmon row's live pwm value back into its
+// previous-speed state (the same seeding gpu rows get from NVML): the chips
+// report 0-255, config space is 0-100%. An unreadable pwm file leaves that
+// channel at -1 (unknown).
+func seedHwmonPrevSpeeds(config *Config, s *daemonState) {
+	for i := range config.Fans {
+		f := &config.Fans[i]
+		if f.disabled || f.Hwmon == nil || f.hwmonDir == "" {
+			continue
+		}
+		for c := range s.prevFanSpeeds[i] {
+			if v, err := agentInt("hwmon-pwm", f.hwmonDir, strconv.Itoa(f.pwmFileN(c))); err == nil {
+				s.prevFanSpeeds[i][c] = (v*100 + 127) / 255
+			}
+		}
+	}
+}
+
+func runMonitoringLoop(live *atomic.Pointer[fleet], stopChan <-chan struct{}) {
 	log.Println("INFO: Starting monitoring loop...")
 
-	processDevices(config, s, true)
+	f := live.Load()
+	processDevices(f.config, f.state, true)
 
-	ticker := time.NewTicker(time.Duration(config.TimeToUpdate) * time.Millisecond)
+	interval := time.Duration(f.config.TimeToUpdate) * time.Millisecond
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
@@ -2135,7 +2350,14 @@ func runMonitoringLoop(config Config, s *daemonState, stopChan <-chan struct{}) 
 			log.Println("INFO: Received shutdown signal, stopping monitoring loop...")
 			return
 		case <-ticker.C:
-			processDevices(config, s, false)
+			// A hot reload swaps the fleet between cycles; every cycle runs
+			// against one consistent config/state pair.
+			f = live.Load()
+			processDevices(f.config, f.state, false)
+			if next := time.Duration(f.config.TimeToUpdate) * time.Millisecond; next != interval {
+				interval = next
+				ticker.Reset(next)
+			}
 		}
 	}
 }
@@ -2455,7 +2677,8 @@ func readConfigPreview() int {
 
 const usageText = `usage: curve-commander [--list-gpus | --list-hwmon | --list-powercap | --write-config | --read-config | --test-mode]
 
-  (no flags)         run the daemon; reads config.yaml from the working directory
+  (no flags)         run the daemon; reads config.yaml from the working
+                     directory
   --test-mode        interactive TUI to audition fan sound: every controllable
                      fan channel (GPU + hwmon pwm) as a row; type a speed %, or
                      step with +/-, and listen. Stop the daemon service first.
@@ -2851,139 +3074,63 @@ func run() int {
 	// one-shot modes speak in fmt.Printf and never log.
 	log.Println("INFO: Logging setup complete (journald).")
 
-	config, err := loadConfiguration("config.yaml")
+	configPath := "config.yaml"
+	data, err := os.ReadFile(configPath)
 	if err != nil {
-		log.Printf("FATAL: %v", err)
+		log.Printf("FATAL: failed to load config %s: %v", configPath, err)
+		return 1
+	}
+	initial, err := bringUp(data, nil)
+	if err != nil {
+		log.Printf("FATAL: failed to load config %s: %v", configPath, err)
 		return 1
 	}
 
-	// GPU queries are only made when the config actually names GPUs: a
-	// hwmon-only config runs fine without a driver at all.
-	needNVML := len(config.GPUs) > 0
-	needHwmon := false
-	for _, spec := range config.sourceList {
-		if spec.Kind == sourceGPU {
-			needNVML = true
-		}
-	}
-	for _, f := range config.Fans {
-		if f.Hwmon != nil {
-			needHwmon = true
-		}
-	}
-
-	var fanCounts []int
-	var prevFanSpeeds [][]int
-	var hardwareUUIDs []string
-	if needNVML {
-		_, fanCounts, prevFanSpeeds, hardwareUUIDs, err = initializeDevices()
-		if err != nil {
-			log.Printf("FATAL: %v", err)
-			return 1
-		}
-	}
-	managedByIndex := managedByUUID(config.GPUs, hardwareUUIDs)
-	for i, j := range managedByIndex {
-		if j >= 0 && hardwareUUIDs[i] != "" {
-			log.Printf("INFO: GPU %d (%s) is managed as gpus[%d] in the config.", i, hardwareUUIDs[i], j)
-		}
-	}
-	var hwmonDirs map[string]string
-	if needHwmon {
-		hwmonDirs, err = resolveHwmonDirs(hwmonNamesInConfig(config))
-		if err != nil {
-			log.Printf("FATAL: %v", err)
-			return 1
-		}
-	}
-
-	// Resolve each fans: entry's runtime identity; unresolvable entries are
-	// disabled with a warning, never fatal on their own.
-	uuidIdx := uuidIndexMap(hardwareUUIDs)
-	resolveFanRows(&config, uuidIdx, hwmonDirs, fanCounts)
-
-	state := newDaemonState(config, managedByIndex, fanCounts)
-	// Reconcile first: it fills in ShutdownTemp, which wireSourceRuntimes
-	// copies as the gpu sources' plausibility ceiling.
-	reconcileCriticalTemp(&config, state)
-	wireSourceRuntimes(config, state, uuidIdx, hwmonDirs)
-
-	// Upgrade gpu-backed rows to the NVML current speeds so step-mode range
-	// inference and the hold gates start from reality, not from -1.
-	for i := range config.Fans {
-		f := &config.Fans[i]
-		if f.disabled || f.hwIdx < 0 || f.hwIdx >= len(prevFanSpeeds) {
-			continue
-		}
-		for c := range state.prevFanSpeeds[i] {
-			if nvmlIdx := f.nvmlChan(c); nvmlIdx >= 0 && nvmlIdx < len(prevFanSpeeds[f.hwIdx]) {
-				state.prevFanSpeeds[i][c] = prevFanSpeeds[f.hwIdx][nvmlIdx]
-			}
-		}
-	}
-
-	applyPowerLimit(config, state)
-
-	for i := range config.Fans {
-		f := &config.Fans[i]
-		if f.disabled {
-			continue
-		}
-		if f.MinHoldS > 0 {
-			dedupedLog.logf("INFO: %s: speed decreases are held for at least %d second(s) after each raise.", f.label(i), f.MinHoldS)
-		}
-		for j := range f.Inputs {
-			if f.Inputs[j].MinHoldW > 0 {
-				dedupedLog.logf("INFO: %s input source %q: speed decreases also require source power to drop at least %d W from the last raise.", f.label(i), f.Inputs[j].resolved.describe(), f.Inputs[j].MinHoldW)
-			}
-		}
-	}
-
-	// Fatal only when nothing at all is manageable: no enabled fan entry and no
-	// matched card action.
-	enabledFans := 0
-	for _, f := range config.Fans {
-		if !f.disabled {
-			enabledFans++
-		}
-	}
-	matchedCards := 0
-	for _, j := range state.managedByIndex {
-		if j >= 0 {
-			matchedCards++
-		}
-	}
-	if enabledFans == 0 && matchedCards == 0 {
-		log.Printf("FATAL: nothing is manageable: every fans: entry is disabled and no gpus: card action matches a device on this system; refusing to run.")
-		return 1
-	}
+	// The live fleet: a hot reload swaps it between monitoring cycles.
+	var live atomic.Pointer[fleet]
+	live.Store(initial)
 
 	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 
 	stopChan := make(chan struct{})
 	go func() {
-		sig := <-sigChan
-		log.Printf("INFO: Received signal %v, initiating graceful shutdown...", sig)
-		close(stopChan)
-
-		sig = <-sigChan
-		log.Printf("WARN: Received second signal %v during shutdown; attempting best-effort cleanup, then forcing exit.", sig)
-		// Best effort: restore fans to automatic control so the GPUs aren't left
-		// in MANUAL policy at the last commanded speed. Wait for any in-flight
-		// monitoring cycle to finish first, so no hardware request is in flight
-		// when the fans are released. If the agent or driver is wedged mid-call
-		// the lock is never released and we hang here, SIGKILL (kill -9) remains
-		// the only hard escape.
-		state.agentMu.Lock()
-		resetFansToAuto(config, state)
-		os.Exit(1)
+		stopping := false
+		for {
+			sig := <-sigChan
+			if sig == syscall.SIGHUP {
+				if stopping {
+					log.Printf("WARN: Ignoring SIGHUP during shutdown.")
+					continue
+				}
+				hotReloadConfig(configPath, &live)
+				continue
+			}
+			if !stopping {
+				log.Printf("INFO: Received signal %v, initiating graceful shutdown...", sig)
+				stopping = true
+				close(stopChan)
+			}
+			sig = <-sigChan
+			log.Printf("WARN: Received second signal %v during shutdown; attempting best-effort cleanup, then forcing exit.", sig)
+			// Best effort: restore fans to automatic control so the GPUs aren't left
+			// in MANUAL policy at the last commanded speed. Wait for any in-flight
+			// monitoring cycle to finish first, so no hardware request is in flight
+			// when the fans are released. If the agent or driver is wedged mid-call
+			// the lock is never released and we hang here, SIGKILL (kill -9) remains
+			// the only hard escape.
+			cur := live.Load()
+			cur.state.agentMu.Lock()
+			resetFansToAuto(cur.config, cur.state)
+			os.Exit(1)
+		}
 	}()
 
-	runMonitoringLoop(config, state, stopChan)
+	runMonitoringLoop(&live, stopChan)
 
 	// Note: power limits are intentionally NOT reset on shutdown.
-	resetFansToAuto(config, state)
+	cur := live.Load()
+	resetFansToAuto(cur.config, cur.state)
 
 	log.Println("INFO: Graceful shutdown complete.")
 	return 0

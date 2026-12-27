@@ -15,6 +15,7 @@ StartLimitBurst=3
 Type=simple
 User=curve-commander
 ExecStart=/usr/local/bin/curve-commander
+ExecReload=/bin/kill -HUP $MAINPID
 WorkingDirectory=/etc/curve-commander
 StandardOutput=journal
 StandardError=journal

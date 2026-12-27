@@ -12,6 +12,7 @@ StartLimitBurst=3
 [Service]
 Type=simple
 ExecStart=/usr/local/bin/curve-commander
+ExecReload=/bin/kill -HUP $MAINPID
 WorkingDirectory=/etc/curve-commander
 Restart=on-failure
 RestartSec=10

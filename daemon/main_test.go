@@ -3319,3 +3319,94 @@ func TestResolveHwmonDirs_FakeTree(t *testing.T) {
 		t.Errorf("resolveHwmonDirs on a missing tree = %v, want empty", dirs)
 	}
 }
+
+// bringUp is the unit a hot reload (SIGHUP today, the config API later) runs
+// through: it must carry the runtime state that cannot be re-derived from the
+// config file, re-seed previous speeds from the hardware, and refuse a config
+// that would leave nothing manageable without disturbing the previous fleet.
+func TestBringUp_HotReloadCarriesRuntimeState(t *testing.T) {
+	dir := useFakeHwmonRoot(t)
+	devDir := filepath.Join(dir, "hwmon0")
+	if err := os.Mkdir(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"name":        "fakefan\n",
+		"pwm1":        "0\n",
+		"pwm1_enable": "0\n",
+		"temp1_input": "45000\n",
+	} {
+		if err := os.WriteFile(filepath.Join(devDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := []byte(`update-ms: 10
+fans:
+  - hwmon: fakefan
+    channels: [1]
+    source: fakefan:temp1_input
+    temperature-ranges:
+      - max: 60
+        fan: 50
+`)
+	f1, err := bringUp(cfg, nil)
+	if err != nil {
+		t.Fatalf("first bringUp failed: %v", err)
+	}
+
+	// The daemon commands the fan once: this flips pwm1_enable to manual (1)
+	// and writes pwm1, exactly like a monitoring cycle would.
+	if !f1.state.writeChannel(f1.config, 0, 0, 50) {
+		t.Fatal("writeChannel failed")
+	}
+	f1.state.killAttempts[4242] = time.Now()
+
+	f2, err := bringUp(cfg, f1)
+	if err != nil {
+		t.Fatalf("reload bringUp failed: %v", err)
+	}
+	// The startup enable value (0) must survive the reload: a re-resolve would
+	// otherwise read the enable file back after the daemon itself flipped it to
+	// manual, memo 1, and leave the channel manual after shutdown instead of
+	// restoring firmware control.
+	if got := f2.config.Fans[0].pwmEnableMemo[0]; got != 0 {
+		t.Errorf("pwmEnableMemo after reload = %d, want the carried-over 0", got)
+	}
+	// Previous speeds are re-seeded from the live pwm value (the 50% write left
+	// 128 on the 0-255 scale), not from -1.
+	if got := f2.state.prevFanSpeeds[0][0]; got != 50 {
+		t.Errorf("prevFanSpeeds after reload = %d, want 50", got)
+	}
+	// Kill-escalation tracking survives the reload.
+	if _, ok := f2.state.killAttempts[4242]; !ok {
+		t.Error("killAttempts did not survive the reload")
+	}
+	// Shutdown on the reloaded fleet still restores firmware control.
+	f2.config.Fans[0].releaseToDriver()
+	data, err := os.ReadFile(filepath.Join(devDir, "pwm1_enable"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(string(data)); got != "0" {
+		t.Errorf("pwm1_enable after releaseToDriver = %q, want 0", got)
+	}
+
+	// Configs that would leave nothing manageable are rejected...
+	for _, bad := range [][]byte{
+		[]byte(`update-ms: 10
+fans:
+  - hwmon: nonexistent-chip
+    channels: [1]
+    source: nonexistent-chip:temp1_input
+    temperature-ranges:
+      - max: 60
+        fan: 50
+`),
+		[]byte(`update-ms: 10`),
+	} {
+		if _, err := bringUp(bad, f2); err == nil {
+			t.Error("bringUp accepted a config with nothing manageable")
+		}
+	}
+}
