@@ -1388,6 +1388,7 @@ type daemonState struct {
 	// daemonState is built), and critical-temp/floor policy still wins over
 	// them: an emergency is never bypassed by a stale override.
 	manual       [][]int
+	sourceAddrs  []string             // parallel to config.sourceList; row 0 is "" (see snapshot.SourceAddrs)
 	sources      []sourceRuntime      // parallel to config.sourceList
 	killAttempts map[uint32]time.Time // PID -> first SIGTERM time; see killGPUProcesses
 	hold         *speedHoldTracker
@@ -1419,6 +1420,12 @@ func newDaemonState(config Config, managedByIndex []int, fanCounts []int) *daemo
 		sources:        make([]sourceRuntime, len(config.sourceList)),
 		killAttempts:   make(map[uint32]time.Time),
 		hold:           newSpeedHoldTracker(holdS, rows, chans),
+	}
+	// Row 0 is the unused placeholder; the GUI joins its inputs' source: to
+	// the live temps rows through these address strings.
+	s.sourceAddrs = make([]string, len(config.sourceList))
+	for i := 1; i < len(config.sourceList); i++ {
+		s.sourceAddrs[i] = config.sourceList[i].describe()
 	}
 	// Every speed starts -1 (unknown): step-mode range inference then maps
 	// the first cycle's temperature straight to its range. run() upgrades
@@ -2153,6 +2160,11 @@ type fleet struct {
 // hotReloadConfig re-reads the config file and swaps the live fleet. Any
 // failure keeps the previous fleet running.
 func hotReloadConfig(configPath string, live *atomic.Pointer[fleet]) {
+	// applyMu serializes against POST /api/config: that handler Stores the
+	// new fleet before persisting it, so a reload racing an apply could
+	// otherwise Store the older fleet last, leaving live != file.
+	applyMu.Lock()
+	defer applyMu.Unlock()
 	data, err := os.ReadFile(configPath)
 	if err != nil {
 		log.Printf("ERROR: SIGHUP reload: reading %s: %v; keeping the previous config.", configPath, err)
@@ -2707,6 +2719,7 @@ const usageText = `usage: curve-commander [--list-gpus | --list-hwmon | --list-p
                      directory
   --port N           daemon mode: serve the GUI JSON API on 127.0.0.1:N
                      (default 21002)
+  --disable-http     never serve the GUI JSON API
   --test-mode        interactive TUI to audition fan sound: every controllable
                      fan channel (GPU + hwmon pwm) as a row; type a speed %, or
                      step with +/-, and listen. Stop the daemon service first.
@@ -2736,6 +2749,9 @@ func resolveCommand(args []string) string {
 	switch args[0] {
 	case "--port":
 		// Daemon mode with an API port override; run() parses the value.
+		return "daemon"
+	case "--disable-http":
+		// Daemon mode without the GUI API; run() checks via httpDisabled.
 		return "daemon"
 	case "--list-gpus":
 		return "list-gpus"
@@ -3132,10 +3148,13 @@ func run() int {
 	var live atomic.Pointer[fleet]
 	live.Store(initial)
 
-	// The GUI's HTTP surface
-	if err := startAPI(&live, configPath, port); err != nil {
-		log.Printf("FATAL: %v", err)
-		return 1
+	// The GUI's HTTP surface, loopback only;
+	// --disable-http turns the whole surface off.
+	if !httpDisabled(os.Args[1:]) {
+		if err := startAPI(&live, configPath, port); err != nil {
+			log.Printf("FATAL: %v", err)
+			return 1
+		}
 	}
 
 	sigChan := make(chan os.Signal, 1)

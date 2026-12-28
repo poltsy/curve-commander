@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>curve-commander</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #14161a; --card: #1e2128; --card2: #262a33; --line: #343a46;
+    --text: #d7dce4; --dim: #8a93a3; --accent: #4fa3e3; --good: #5fb877;
+    --bad: #e06c6c; --warn: #d9a441;
+  }
+  * { box-sizing: border-box; }
+  body {
+    background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, sans-serif; margin: 0 auto; padding: 16px;
+    max-width: 1100px;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  h2 { font-size: 15px; margin: 0 0 10px; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
+  section { margin-bottom: 22px; }
+  .cards { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px 12px; flex: 1 1 340px; max-width: 100%; min-width: 320px;
+  }
+  .card h3 { margin: 0 0 8px; font-size: 14px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 6px; }
+  .row > label { color: var(--dim); min-width: 86px; }
+  .fld { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  .fld[hidden] { display: none; }
+  .fld > label { color: var(--dim); white-space: nowrap; }
+  /* selects size to their longest option; let them shrink inside cards instead of bursting out */
+  .fld > select { min-width: 0; }
+  input, select, button {
+    background: var(--card2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 5px; padding: 4px 7px; font: inherit;
+  }
+  input[type=number] { width: 5.5em; }
+  input.wide { flex: 1; min-width: 120px; }
+  button { cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #0b0d10; font-weight: 600; }
+  button.danger:hover { border-color: var(--bad); color: var(--bad); }
+  button.tiny { padding: 1px 6px; font-size: 12px; }
+  table.points { border-collapse: collapse; margin: 6px 0; width: 100%; table-layout: fixed; }
+  table.points td { padding: 1px 4px 1px 0; min-width: 0; }
+  table.points td:last-child { width: 30px; }
+  table.points input { width: 100%; min-width: 0; }
+  .badge { border-radius: 4px; padding: 0 6px; font-size: 12px; border: 1px solid var(--line); color: var(--dim); }
+  .badge.on { color: #0b0d10; background: var(--bad); border-color: var(--bad); }
+  .badge.on.warn { background: var(--warn); border-color: var(--warn); }
+  .live-temp { color: var(--accent); font-variant-numeric: tabular-nums; min-width: 4em; display: inline-block; }
+  .speed { font-variant-numeric: tabular-nums; min-width: 3.5em; display: inline-block; }
+  .hint { color: var(--dim); font-size: 12px; }
+  .err { color: var(--bad); white-space: pre-wrap; }
+  .ok { color: var(--good); }
+  #banner { margin: 8px 0; }
+  #banner:empty { display: none; }
+  header .row { align-items: baseline; }
+  svg.plot { background: var(--card2); border: 1px solid var(--line); border-radius: 6px; display: block; width: 100%; aspect-ratio: 360 / 190; height: auto; touch-action: none; }
+  svg.plot text { fill: var(--dim); font-size: 10px; }
+  svg.plot .grid { stroke: var(--line); stroke-width: 1; }
+  svg.plot .curve { stroke: var(--accent); stroke-width: 2; fill: none; }
+  svg.plot .pt { fill: var(--card); stroke: var(--accent); stroke-width: 2; cursor: col-resize; }
+  svg.plot .op { fill: var(--good); pointer-events: none; }
+  .subcard { border: 1px dashed var(--line); border-radius: 6px; padding: 6px 8px; margin: 6px 0; }
+  #adder { position: fixed; inset-inline-end: 16px; inset-block-end: 16px; display: flex; flex-direction: column; gap: 8px; z-index: 10; }
+</style>
+</head>
+<body>
+<header>
+  <h1>curve-commander</h1>
+  <div class="row">
+    <label>update-ms <input type="number" id="update-ms" min="10"></label>
+    <label>sensor-samples <input type="number" id="sensor-samples" min="1"></label>
+    <button id="apply" class="primary">Apply</button>
+    <span id="status" class="hint"></span>
+  </div>
+  <div id="banner"></div>
+</header>
+<section id="sec-curves"><h2>Curves</h2><div class="cards" id="curves"></div></section>
+<section id="sec-sources"><h2>Temperature sources</h2><div class="cards" id="sources"></div></section>
+<section id="sec-gpus"><h2>GPU card actions</h2><div class="cards" id="gpus"></div></section>
+<section id="sec-fans"><h2>Fans</h2><div class="cards" id="fans"></div></section>
+<datalist id="dl-hwmon"></datalist>
+<datalist id="dl-gpu"></datalist>
+<datalist id="dl-tempfile"></datalist>
+<datalist id="dl-powercap"></datalist>
+<datalist id="dl-source"></datalist>
+<datalist id="dl-curve"></datalist>
+<nav id="adder" aria-label="add">
+  <button id="add-curve">+ curve</button>
+  <button id="add-source">+ source</button>
+  <button id="add-fan">+ fan</button>
+</nav>
+<script src="app.js"></script>
+</body>
+</html>

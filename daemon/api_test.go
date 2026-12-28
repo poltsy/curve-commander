@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -595,5 +596,161 @@ func TestAPIPortFlag(t *testing.T) {
 		if _, err := apiPort(bad); err == nil {
 			t.Errorf("apiPort(%v) accepted a bad port", bad)
 		}
+	}
+}
+
+func TestAPICrossOriginGuard(t *testing.T) {
+	var live atomic.Pointer[fleet]
+	live.Store(&fleet{config: Config{TimeToUpdate: 1000}, state: &daemonState{}})
+	srv := httptest.NewServer(newAPIMux(&live, filepath.Join(t.TempDir(), "config.yaml")))
+	defer srv.Close()
+
+	// A local client (the GUI, curl): loopback Host, no Sec-Fetch-Site.
+	resp, err := http.Get(srv.URL + "/api/state")
+	if err != nil {
+		t.Fatalf("GET /api/state: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("local GET /api/state status = %d, want 200", resp.StatusCode)
+	}
+
+	// A CSRF request from another web page: browsers mark it cross-site.
+	req, err := http.NewRequest("GET", srv.URL+"/api/state", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("cross-site GET: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("cross-site GET status = %d, want 403", resp.StatusCode)
+	}
+
+	// DNS rebinding: the request reaches the loopback listener but carries
+	// the attacker's Host.
+	req, err = http.NewRequest("GET", srv.URL+"/api/state", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "evil.example"
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("rebound GET: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("rebound GET status = %d, want 403", resp.StatusCode)
+	}
+
+	// The Host parser accepts the loopback names and nothing else.
+	for _, good := range []string{"127.0.0.1:21002", "127.0.0.2:21002", "[::1]:21002", "localhost", "localhost:21002", "127.0.0.1"} {
+		if !loopbackHost(good) {
+			t.Errorf("loopbackHost(%q) = false, want true", good)
+		}
+	}
+	for _, bad := range []string{"evil.example", "", "localhost.evil.example", "192.168.1.1:21002"} {
+		if loopbackHost(bad) {
+			t.Errorf("loopbackHost(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestAPIFrontendAndSourceAddrs(t *testing.T) {
+	dir := useFakeHwmonRoot(t)
+	devDir := filepath.Join(dir, "hwmon0")
+	if err := os.Mkdir(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"name":        "fakefan\n",
+		"pwm1":        "0\n",
+		"pwm1_enable": "0\n",
+		"temp1_input": "45000\n",
+	} {
+		if err := os.WriteFile(filepath.Join(devDir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := []byte(`update-ms: 10
+fans:
+  - hwmon: fakefan
+    channels: [1]
+    source: fakefan:temp1_input
+    temperature-ranges:
+      - max: 60
+        fan: 50
+`)
+	f, err := bringUp(cfg, nil)
+	if err != nil {
+		t.Fatalf("bringUp failed: %v", err)
+	}
+	var live atomic.Pointer[fleet]
+	live.Store(f)
+	processDevices(f.config, f.state, true)
+
+	srv := httptest.NewServer(newAPIMux(&live, filepath.Join(t.TempDir(), "config.yaml")))
+	defer srv.Close()
+
+	// The GUI page itself: "/" serves the embedded index.html, "/app.js" the
+	// script, and anything else under the catch-all 404s.
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
+		t.Errorf("GET / Content-Type = %q, want text/html", ct)
+	}
+	if !strings.Contains(string(body), "<title>curve-commander</title>") {
+		t.Errorf("GET / body does not look like the GUI page: %.80q", body)
+	}
+
+	resp, err = http.Get(srv.URL + "/app.js")
+	if err != nil {
+		t.Fatalf("GET /app.js: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /app.js status = %d, want 200", resp.StatusCode)
+	}
+	if !strings.Contains(string(body), "function toYAML") {
+		t.Errorf("GET /app.js body does not look like the GUI script: %.80q", body)
+	}
+
+	resp, err = http.Get(srv.URL + "/missing")
+	if err != nil {
+		t.Fatalf("GET /missing: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /missing status = %d, want 404", resp.StatusCode)
+	}
+
+	// The join key: source row 0 is the placeholder, row 1 the fan's source.
+	var payload struct {
+		State struct {
+			SourceAddrs []string `json:"source-addrs"`
+		} `json:"state"`
+	}
+	resp, err = http.Get(srv.URL + "/api/state")
+	if err != nil {
+		t.Fatalf("GET /api/state: %v", err)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		t.Fatalf("decoding /api/state: %v", err)
+	}
+	resp.Body.Close()
+	if !slices.Equal(payload.State.SourceAddrs, []string{"", "fakefan:temp1_input"}) {
+		t.Errorf("state.source-addrs = %q, want [\"\" fakefan:temp1_input]", payload.State.SourceAddrs)
 	}
 }

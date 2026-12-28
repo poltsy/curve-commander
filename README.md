@@ -399,9 +399,9 @@ Opens an interactive TUI listing every controllable gpu and hwmon fan channel th
 
 ### HTTP API
 
-The daemon serves a loopback-only JSON API on `127.0.0.1:21002`
+The daemon serves a loopback-only JSON API on `127.0.0.1:21002`.
 
-`--port N` overrides the port.
+`--port N` overrides the port and `--disable-http` turns the API off entirely.
 
 | request                 | description                                                     |
 | ----------------------- | --------------------------------------------------------------- |

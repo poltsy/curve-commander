@@ -43,6 +43,11 @@ type snapshot struct {
 	// cooling or was last left to driver/firmware control.
 	CriticalActive []bool `json:"critical-active"`
 	FloorAuto      []bool `json:"floor-auto"`
+	// SourceAddrs[i] identifies source row i by its address string (row 0 is
+	// the unused placeholder, ""): the GUI's join key between a fan input's
+	// source: and the temps row. Static per fleet, so it rides along in every
+	// snapshot instead of the GUI re-deriving the row order.
+	SourceAddrs []string `json:"source-addrs"`
 }
 
 // recordSnapshot stores this cycle's row state for the /api/state reader.
@@ -59,6 +64,8 @@ func (s *daemonState) recordSnapshot(temps []int, sampled []bool) {
 		PrevFanSpeeds:  speeds,
 		CriticalActive: slices.Clone(s.criticalActive),
 		FloorAuto:      slices.Clone(s.floorAuto),
+		// Immutable after newDaemonState: no clone needed, same as the struct.
+		SourceAddrs: s.sourceAddrs,
 	}
 	s.snapMu.Lock()
 	s.snap = snap
@@ -179,7 +186,7 @@ var applyMu sync.Mutex
 
 // newAPIMux routes the GUI API. Method-aware patterns are all Go 1.22's
 // ServeMux gives us. configPath is the file POST /api/config persists to.
-func newAPIMux(live *atomic.Pointer[fleet], configPath string) *http.ServeMux {
+func newAPIMux(live *atomic.Pointer[fleet], configPath string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -204,6 +211,8 @@ func newAPIMux(live *atomic.Pointer[fleet], configPath string) *http.ServeMux {
 		}
 	})
 	mux.HandleFunc("GET /api/stream", streamHandler(live))
+	// The GUI page itself: the embedded frontend directory, served at "/".
+	mux.Handle("GET /", http.FileServerFS(webFS))
 	mux.HandleFunc("POST /api/fans/manual", func(w http.ResponseWriter, r *http.Request) {
 		var req manualFanRequest
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
@@ -241,7 +250,28 @@ func newAPIMux(live *atomic.Pointer[fleet], configPath string) *http.ServeMux {
 			log.Printf("ERROR: config applied but saving %s failed: %v", configPath, err)
 		}
 	})
-	return mux
+	return guardCrossOrigin(mux)
+}
+
+// guardCrossOrigin rejects a CSRF request initiated from another web page
+// and DNS rebinding
+func guardCrossOrigin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Sec-Fetch-Site") == "cross-site" || !loopbackHost(r.Host) {
+			writeAPIError(w, http.StatusForbidden, errors.New("cross-origin request rejected: the GUI API serves the loopback address only"))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// loopbackHost reports whether an HTTP Host header names the local machine
+// ("127.0.0.1:port", "[::1]:port", "localhost" or "localhost:port").
+func loopbackHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return host == "localhost" || net.ParseIP(host).IsLoopback()
 }
 
 // manualFanRequest is the POST /api/fans/manual body: it names one fans:
@@ -438,6 +468,12 @@ func startAPI(live *atomic.Pointer[fleet], configPath string, port int) error {
 		}
 	}()
 	return nil
+}
+
+// httpDisabled reports whether --disable-http was passed: the daemon then
+// monitors and hot-reloads as usual but never listens on the GUI API.
+func httpDisabled(args []string) bool {
+	return slices.Contains(args, "--disable-http")
 }
 
 // apiPort extracts the --port N override from the daemon-mode arguments;

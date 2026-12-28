@@ -95,14 +95,17 @@ done
 
 # --- build -------------------------------------------------------------------
 
-# Build both binaries if either is missing or any source/module file is newer
-# than them, so re-running the installer after editing code never installs a
-# stale binary. (go build -o, not go build ./agent: the output name would
-# collide with the package directory.)
+# Build both binaries if either is missing or any file the build consumes is
+# newer than them, so re-running the installer after editing code never
+# installs a stale binary. Consumed inputs: *.go, go.mod/go.sum, and the
+# go:embed-ed daemon/frontend/ assets (deeper than maxdepth 2 and not .go,
+# so they need their own path match). (go build -o, not go build ./agent:
+# the output name would collide with the package directory.)
 needs_build=0
 for b in curve-commander curve-commander-agent; do
     if [ ! -f "$SCRIPT_DIR/$b" ] || \
-       find "$SCRIPT_DIR" -maxdepth 2 \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' \) \
+       find "$SCRIPT_DIR" -name .git -prune -o \
+           \( -name '*.go' -o -name 'go.mod' -o -name 'go.sum' -o -path '*/frontend/*' \) \
            -newer "$SCRIPT_DIR/$b" -print -quit | grep -q .; then
         needs_build=1
         break
