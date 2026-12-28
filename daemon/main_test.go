@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"github.com/tmc/lib/nvidia/nvml"
 )
 
 // The --write-config template is hand-written YAML: this guards that it stays
@@ -1787,14 +1787,14 @@ func TestPreviewCurve_UUIDs_RealHardware(t *testing.T) {
 	count := requireNVML(t)
 
 	uuids := make([]string, 0, count)
-	for i := 0; i < count; i++ {
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			t.Fatalf("GPU %d: DeviceGetHandleByIndex: %s", i, nvml.ErrorString(ret))
+	for i := range count {
+		device, err := nvml.NewDeviceByIndex(uint32(i))
+		if err != nil {
+			t.Fatalf("GPU %d: NewDeviceByIndex: %v", i, err)
 		}
-		uuid, ret := device.GetUUID()
-		if ret != nvml.SUCCESS {
-			t.Fatalf("GPU %d: GetUUID: %s", i, nvml.ErrorString(ret))
+		uuid, err := device.UUID()
+		if err != nil {
+			t.Fatalf("GPU %d: UUID: %v", i, err)
 		}
 		uuids = append(uuids, uuid)
 	}
@@ -2195,22 +2195,22 @@ func TestManagedByUUID(t *testing.T) {
 
 func requireNVML(t *testing.T) int {
 	t.Helper()
-	if ret := nvml.Init(); ret != nvml.SUCCESS {
-		t.Skipf("NVML unavailable: %s", nvml.ErrorString(ret))
+	if err := nvml.Init(); err != nil {
+		t.Skipf("NVML unavailable: %v", err)
 	}
 	t.Cleanup(func() {
-		if ret := nvml.Shutdown(); ret != nvml.SUCCESS {
-			t.Errorf("nvml.Shutdown during cleanup: %s", nvml.ErrorString(ret))
+		if err := nvml.Shutdown(); err != nil {
+			t.Errorf("nvml.Shutdown during cleanup: %v", err)
 		}
 	})
-	count, ret := nvml.DeviceGetCount()
-	if ret != nvml.SUCCESS {
-		t.Skipf("DeviceGetCount failed: %s", nvml.ErrorString(ret))
+	count, err := nvml.DeviceGetCount()
+	if err != nil {
+		t.Skipf("DeviceGetCount failed: %v", err)
 	}
 	if count == 0 {
 		t.Skip("no NVIDIA devices")
 	}
-	return count
+	return int(count)
 }
 
 func requireRoot(t *testing.T) {
@@ -2225,14 +2225,14 @@ func TestHardware_UUIDsAreUniqueAndMapToConfig(t *testing.T) {
 
 	hardwareUUIDs := make([]string, count)
 	seen := make(map[string]bool, count)
-	for i := 0; i < count; i++ {
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			t.Fatalf("GPU %d: DeviceGetHandleByIndex: %s", i, nvml.ErrorString(ret))
+	for i := range count {
+		device, err := nvml.NewDeviceByIndex(uint32(i))
+		if err != nil {
+			t.Fatalf("GPU %d: NewDeviceByIndex: %v", i, err)
 		}
-		uuid, ret := device.GetUUID()
-		if ret != nvml.SUCCESS {
-			t.Fatalf("GPU %d: GetUUID: %s", i, nvml.ErrorString(ret))
+		uuid, err := device.UUID()
+		if err != nil {
+			t.Fatalf("GPU %d: UUID: %v", i, err)
 		}
 		if uuid == "" {
 			t.Fatalf("GPU %d reports an empty UUID", i)
@@ -2292,11 +2292,11 @@ func TestReconcileCriticalTemp_RealHardware(t *testing.T) {
 		}
 		// The reconciled thresholds must make real readings plausible
 		// this is the exact check the monitoring loop applies.
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			t.Fatalf("GPU %d: DeviceGetHandleByIndex: %s", i, nvml.ErrorString(ret))
+		device, err := nvml.NewDeviceByIndex(uint32(i))
+		if err != nil {
+			t.Fatalf("GPU %d: NewDeviceByIndex: %v", i, err)
 		}
-		if temp, ret := nvml.DeviceGetTemperature(device, nvml.TEMPERATURE_GPU); ret == nvml.SUCCESS {
+		if temp, err := device.Temperature(nvml.TemperatureGpu); err == nil {
 			if plausible, _ := plausibleTemperature(int(temp), g.ShutdownTemp); !plausible {
 				t.Errorf("GPU %d: real reading %d°C rejected by plausibleTemperature (shutdown=%d)", i, temp, g.ShutdownTemp)
 			}
@@ -2306,32 +2306,32 @@ func TestReconcileCriticalTemp_RealHardware(t *testing.T) {
 
 func TestHardware_ReadQueriesAreSane(t *testing.T) {
 	count := requireNVML(t)
-	for i := 0; i < count; i++ {
-		device, ret := nvml.DeviceGetHandleByIndex(i)
-		if ret != nvml.SUCCESS {
-			t.Fatalf("GPU %d: DeviceGetHandleByIndex: %s", i, nvml.ErrorString(ret))
+	for i := range count {
+		device, err := nvml.NewDeviceByIndex(uint32(i))
+		if err != nil {
+			t.Fatalf("GPU %d: NewDeviceByIndex: %v", i, err)
 		}
-		fans, ret := nvml.DeviceGetNumFans(device)
-		if ret != nvml.SUCCESS {
-			t.Errorf("GPU %d: DeviceGetNumFans: %s", i, nvml.ErrorString(ret))
+		fans, err := device.NumFans()
+		if err != nil {
+			t.Errorf("GPU %d: NumFans: %v", i, err)
 			continue
 		}
-		for f := range fans {
-			speed, ret := nvml.DeviceGetFanSpeed_v2(device, f)
-			if ret != nvml.SUCCESS {
-				t.Errorf("GPU %d fan %d: DeviceGetFanSpeed_v2: %s", i, f, nvml.ErrorString(ret))
+		for f := range int(fans) {
+			speed, err := device.FanSpeedV2(uint32(f))
+			if err != nil {
+				t.Errorf("GPU %d fan %d: FanSpeedV2: %v", i, f, err)
 				continue
 			}
-			if speed < 0 || speed > 100 {
+			if speed > 100 {
 				t.Errorf("GPU %d fan %d: speed %d outside 0-100", i, f, speed)
 			}
 		}
-		minMW, maxMW, ret := nvml.DeviceGetPowerManagementLimitConstraints(device)
-		if ret == nvml.SUCCESS {
+		var minMW, maxMW uint32
+		if err := device.PowerManagementLimitConstraints(&minMW, &maxMW); err == nil {
 			if minMW > maxMW {
 				t.Errorf("GPU %d: power limit constraints inverted: min %d > max %d", i, minMW, maxMW)
 			}
-			if cur, ret := nvml.DeviceGetPowerManagementLimit(device); ret == nvml.SUCCESS {
+			if cur, err := device.PowerManagementLimit(); err == nil {
 				if cur < minMW || cur > maxMW {
 					t.Errorf("GPU %d: current power limit %d mW outside [%d, %d]", i, cur, minMW, maxMW)
 				}
@@ -2344,22 +2344,22 @@ func TestApplyPowerLimit_RealHardware(t *testing.T) {
 	requireNVML(t)
 	requireRoot(t)
 
-	device, ret := nvml.DeviceGetHandleByIndex(0)
-	if ret != nvml.SUCCESS {
-		t.Fatalf("DeviceGetHandleByIndex: %s", nvml.ErrorString(ret))
+	device, err := nvml.NewDeviceByIndex(0)
+	if err != nil {
+		t.Fatalf("NewDeviceByIndex: %v", err)
 	}
-	minMW, maxMW, ret := nvml.DeviceGetPowerManagementLimitConstraints(device)
-	if ret != nvml.SUCCESS {
-		t.Skipf("power limit constraints unavailable: %s", nvml.ErrorString(ret))
+	var minMW, maxMW uint32
+	if err := device.PowerManagementLimitConstraints(&minMW, &maxMW); err != nil {
+		t.Skipf("power limit constraints unavailable: %v", err)
 	}
-	origMW, ret := nvml.DeviceGetPowerManagementLimit(device)
-	if ret != nvml.SUCCESS {
-		t.Skipf("current power limit unavailable: %s", nvml.ErrorString(ret))
+	origMW, err := device.PowerManagementLimit()
+	if err != nil {
+		t.Skipf("current power limit unavailable: %v", err)
 	}
 	t.Cleanup(func() {
 		// Best effort: leave the driver exactly as we found it.
-		if ret := nvml.DeviceSetPowerManagementLimit(device, uint32(origMW)); ret != nvml.SUCCESS {
-			t.Errorf("restoring power limit to %d mW: %s", origMW, nvml.ErrorString(ret))
+		if err := device.SetPowerManagementLimit(origMW); err != nil {
+			t.Errorf("restoring power limit to %d mW: %v", origMW, err)
 		}
 	})
 
@@ -2367,17 +2367,17 @@ func TestApplyPowerLimit_RealHardware(t *testing.T) {
 	// limit far below the minimum clamped up: the same clamping applyPowerLimit
 	// performs for user configs.
 	applyPowerLimit(Config{GPUs: []CardAction{{UUID: "test", PowerLimitW: int((maxMW + 50000) / 1000)}}}, &daemonState{managedByIndex: []int{0}})
-	if got, ret := nvml.DeviceGetPowerManagementLimit(device); ret != nvml.SUCCESS {
-		t.Fatalf("reading back power limit: %s", nvml.ErrorString(ret))
-	} else if got != uint32(maxMW) {
+	if got, err := device.PowerManagementLimit(); err != nil {
+		t.Fatalf("reading back power limit: %v", err)
+	} else if got != maxMW {
 		t.Errorf("power limit = %d mW after over-max request, want %d mW (clamped)", got, maxMW)
 	}
 
 	if minMW > 1000 {
 		applyPowerLimit(Config{GPUs: []CardAction{{UUID: "test", PowerLimitW: 1}}}, &daemonState{managedByIndex: []int{0}})
-		if got, ret := nvml.DeviceGetPowerManagementLimit(device); ret != nvml.SUCCESS {
-			t.Fatalf("reading back power limit: %s", nvml.ErrorString(ret))
-		} else if got != uint32(minMW) {
+		if got, err := device.PowerManagementLimit(); err != nil {
+			t.Fatalf("reading back power limit: %v", err)
+		} else if got != minMW {
 			t.Errorf("power limit = %d mW after under-min request, want %d mW (clamped)", got, minMW)
 		}
 	}
@@ -2387,44 +2387,44 @@ func TestFanControlPolicy_RoundTrip(t *testing.T) {
 	requireNVML(t)
 	requireRoot(t)
 
-	device, ret := nvml.DeviceGetHandleByIndex(0)
-	if ret != nvml.SUCCESS {
-		t.Fatalf("DeviceGetHandleByIndex: %s", nvml.ErrorString(ret))
+	device, err := nvml.NewDeviceByIndex(0)
+	if err != nil {
+		t.Fatalf("NewDeviceByIndex: %v", err)
 	}
-	fans, ret := nvml.DeviceGetNumFans(device)
-	if ret != nvml.SUCCESS || fans <= 0 {
-		t.Skipf("no controllable fans reported (ret=%v)", ret)
+	fans, err := device.NumFans()
+	if err != nil || fans <= 0 {
+		t.Skipf("no controllable fans reported (err=%v)", err)
 	}
 
-	origPolicy, ret := nvml.DeviceGetFanControlPolicy_v2(device, 0)
-	if ret != nvml.SUCCESS {
-		t.Skipf("fan control policy unreadable: %s", nvml.ErrorString(ret))
+	origPolicy, err := device.FanControlPolicy(0)
+	if err != nil {
+		t.Skipf("fan control policy unreadable: %v", err)
 	}
 	t.Cleanup(func() {
-		if ret := nvml.DeviceSetFanControlPolicy(device, 0, origPolicy); ret != nvml.SUCCESS {
-			t.Errorf("restoring fan policy %v: %s", origPolicy, nvml.ErrorString(ret))
+		if err := device.SetFanControlPolicy(0, origPolicy); err != nil {
+			t.Errorf("restoring fan policy %v: %v", origPolicy, err)
 		}
 	})
 
 	// On GeForce cards NVML fan writes are frequently NotSupported: that is a
 	// driver fact, not a bug, so a failed write skips rather than fails.
-	if ret := nvml.DeviceSetFanControlPolicy(device, 0, nvml.FAN_POLICY_MANUAL); ret != nvml.SUCCESS {
-		t.Skipf("fan control not supported by this driver/GPU: %s", nvml.ErrorString(ret))
+	if err := device.SetFanControlPolicy(0, nvml.FanPolicyManual); err != nil {
+		t.Skipf("fan control not supported by this driver/GPU: %v", err)
 	}
 	// Command 70%, not merely "some speed": most consumer GeForce cards keep
 	// their fans stopped below ~50%, so a lower command could leave the
 	// tachometer at 0 no matter what the driver accepted.
 	const testSpeed = 70
-	if ret := nvml.DeviceSetFanSpeed_v2(device, 0, testSpeed); ret != nvml.SUCCESS {
-		t.Skipf("setting fan speed not supported: %s", nvml.ErrorString(ret))
+	if err := device.SetFanSpeed(0, testSpeed); err != nil {
+		t.Skipf("setting fan speed not supported: %v", err)
 	}
 	// Verify the write physically took effect: poll the tachometer until the fan
 	// actually spins up (the tachometer lags the command by a second or two).
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		got, ret := nvml.DeviceGetFanSpeed_v2(device, 0)
-		if ret != nvml.SUCCESS {
-			t.Errorf("reading fan speed: %s", nvml.ErrorString(ret))
+		got, err := device.FanSpeedV2(0)
+		if err != nil {
+			t.Errorf("reading fan speed: %v", err)
 			break
 		}
 		if got > 0 {

@@ -24,10 +24,14 @@ A lightweight Linux utility for monitoring hardware temperatures and controlling
 
 ### Prerequisites
 
-- **Go 1.22 or newer**: install via your distribution's package management:
+- **Go 1.27 or newer:** install via your distribution's package management:
 
   ```bash
-  # Debian 13 / Ubuntu 24.04 LTS or newer
+  # Debian 13 trixie-backports
+  sudo apt install golang-go
+
+  # Ubuntu
+  sudo add-apt-repository ppa:longsleep/golang-backports
   sudo apt install golang-go
 
   # Fedora
@@ -36,19 +40,9 @@ A lightweight Linux utility for monitoring hardware temperatures and controlling
 
   or from the official go website [go.dev/dl](https://go.dev/dl/).
 
-- **A C toolchain**: go-nvml uses cgo, so a working C compiler is required even though this project is pure Go:
+The NVML bindings (`github.com/tmc/lib/nvidia`) load `libnvidia-ml.so` at runtime via purego.
 
-  ```bash
-  # Debian/Ubuntu
-  sudo apt install build-essential
-
-  # Fedora
-  sudo dnf install gcc
-  ```
-
-  Keep `CGO_ENABLED=1` (the default on Linux); `CGO_ENABLED=0` will fail to build.
-
-The first build downloads the two module dependencies, `github.com/NVIDIA/go-nvml` and `gopkg.in/yaml.v3`, from the module proxy, so network access (or a warm module cache) is needed once.
+The first build downloads the module dependencies (`github.com/tmc/lib/nvidia`, `golang.org/x/term`, `gopkg.in/yaml.v3`) from the module proxy, so network access (or a warm module cache) is needed once.
 
 ### Building
 

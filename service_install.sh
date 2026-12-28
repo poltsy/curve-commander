@@ -114,10 +114,6 @@ done
 if [[ "$needs_build" -eq 1 && "$UNINSTALL" -eq 0 ]]; then
     echo "==> Building curve-commander + curve-commander-agent..."
     cd "$SCRIPT_DIR"
-    # The go-nvml dependency binds ~30 C functions its bundled nvml.h marks
-    # DEPRECATED(13.x); gcc warns on each while compiling that package.
-    # Dependency-side noise we cannot fix from here, so silence it.
-    export CGO_CFLAGS="${CGO_CFLAGS:+$CGO_CFLAGS }-Wno-deprecated-declarations"
     go build -o curve-commander ./daemon
     go build -o curve-commander-agent ./agent
 fi

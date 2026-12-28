@@ -5,9 +5,10 @@
 //
 // Protocol (one line per request, one line per response):
 //
-// request:  <op> <arg>...     space-separated; args must not contain spaces or newlines
-// response: OK <payload>      payload is op-specific, may be empty
-//           ERR <message>     single-line error the daemon can act on
+//   request:  <op> <arg>...       space-separated; args must not contain spaces or newlines
+//   response: OK <payload>        payload is op-specific, may be empty
+//             or ERR <message>    single-line error the daemon can act on
+
 package main
 
 import (
@@ -29,7 +30,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/NVIDIA/go-nvml/pkg/nvml"
+	"github.com/tmc/lib/nvidia/nvml"
 )
 
 const (
@@ -87,8 +88,8 @@ func main() {
 		sig := <-sigChan
 		log.Printf("INFO: received %v, shutting down...", sig)
 		if nvmlReady.Swap(false) {
-			if ret := nvml.Shutdown(); ret != nvml.SUCCESS {
-				log.Printf("ERROR: unable to shutdown NVML cleanly: %v", nvml.ErrorString(ret))
+			if err := nvml.Shutdown(); err != nil {
+				log.Printf("ERROR: unable to shutdown NVML cleanly: %v", err)
 			}
 		}
 		os.Remove(*socketPath)
@@ -147,16 +148,16 @@ func ensureNVML() error {
 	}
 	deadline := time.Now().Add(nvmlInitTimeout)
 	for {
-		ret := nvml.Init()
-		if ret == nvml.SUCCESS {
+		err := nvml.Init()
+		if err == nil {
 			nvmlReady.Store(true)
 			log.Println("INFO: NVML initialized successfully (on first GPU op).")
 			return nil
 		}
 		if !time.Now().Before(deadline) {
-			return fmt.Errorf("unable to initialize NVML after %v of retries: %v", nvmlInitTimeout, nvml.ErrorString(ret))
+			return fmt.Errorf("unable to initialize NVML after %v of retries: %w", nvmlInitTimeout, err)
 		}
-		log.Printf("WARN: NVML not ready yet (%s); retrying in %v...", nvml.ErrorString(ret), nvmlInitRetryInterval)
+		log.Printf("WARN: NVML not ready yet (%s); retrying in %v...", err, nvmlInitRetryInterval)
 		time.Sleep(nvmlInitRetryInterval)
 	}
 }
@@ -210,18 +211,18 @@ func dispatch(line string) (string, error) {
 	case "gpu-temp":
 		return opGPURead(args, func(d nvml.Device) (any, error) {
 			// Deprecated-in-header v1 read on purpose: the replacement
-			// (GetTemperatureV) needs a newer driver
-			temp, ret := nvml.DeviceGetTemperature(d, nvml.TEMPERATURE_GPU)
-			if ret != nvml.SUCCESS {
-				return nil, nvmlError("GPU temperature unavailable", ret)
+			// (TemperatureV) needs a newer driver
+			temp, err := d.Temperature(nvml.TemperatureGpu)
+			if err != nil {
+				return nil, nvmlError("GPU temperature unavailable", err)
 			}
 			return temp, nil
 		})
 	case "gpu-energy":
 		return opGPURead(args, func(d nvml.Device) (any, error) {
-			e, ret := d.GetTotalEnergyConsumption()
-			if ret != nvml.SUCCESS {
-				return nil, nvmlError("board energy counter unavailable", ret)
+			e, err := d.TotalEnergyConsumption()
+			if err != nil {
+				return nil, nvmlError("board energy counter unavailable", err)
 			}
 			return e, nil
 		})
@@ -256,9 +257,9 @@ func dispatch(line string) (string, error) {
 	}
 }
 
-// nvmlError renders an NVML return code
-func nvmlError(what string, ret nvml.Return) error {
-	return fmt.Errorf("%s: %v", what, nvml.ErrorString(ret))
+// nvmlError decorates an NVML error with the operation that hit it
+func nvmlError(what string, err error) error {
+	return fmt.Errorf("%s: %w", what, err)
 }
 
 // withGPU locks NVML, checks readiness and bounds, and hands fn the device.
@@ -272,16 +273,16 @@ func withGPU(idxArg string, fn func(nvml.Device) (any, error)) (string, error) {
 	}
 	nvmlMu.Lock()
 	defer nvmlMu.Unlock()
-	count, ret := nvml.DeviceGetCount()
-	if ret != nvml.SUCCESS {
-		return "", nvmlError("unable to get NVIDIA device count", ret)
+	count, err := nvml.DeviceGetCount()
+	if err != nil {
+		return "", nvmlError("unable to get NVIDIA device count", err)
 	}
-	if idx < 0 || idx >= count {
+	if idx < 0 || idx >= int(count) {
 		return "", fmt.Errorf("GPU index %d out of range (0-%d)", idx, count-1)
 	}
-	device, ret := nvml.DeviceGetHandleByIndex(idx)
-	if ret != nvml.SUCCESS {
-		return "", nvmlError(fmt.Sprintf("unable to get handle for GPU %d", idx), ret)
+	device, err := nvml.NewDeviceByIndex(uint32(idx))
+	if err != nil {
+		return "", nvmlError(fmt.Sprintf("unable to get handle for GPU %d", idx), err)
 	}
 	v, err := fn(device)
 	if err != nil {
@@ -303,11 +304,11 @@ func opListGPUs() (string, error) {
 	}
 	nvmlMu.Lock()
 	defer nvmlMu.Unlock()
-	count, ret := nvml.DeviceGetCount()
-	if ret != nvml.SUCCESS {
-		return "", nvmlError("unable to get NVIDIA device count", ret)
+	count, err := nvml.DeviceGetCount()
+	if err != nil {
+		return "", nvmlError("unable to get NVIDIA device count", err)
 	}
-	return strconv.Itoa(count), nil
+	return strconv.Itoa(int(count)), nil
 }
 
 // opGPUInfo returns one tab-separated line: uuid, name, fanCount, minMW,
@@ -318,21 +319,22 @@ func opGPUInfo(args []string) (string, error) {
 	}
 	return withGPU(args[0], func(d nvml.Device) (any, error) {
 		uuid := ""
-		if v, ret := d.GetUUID(); ret == nvml.SUCCESS {
+		if v, err := d.UUID(); err == nil {
 			uuid = strings.TrimSpace(v)
 		}
 		name := ""
-		if v, ret := nvml.DeviceGetName(d); ret == nvml.SUCCESS {
+		if v, err := d.Name(); err == nil {
 			name = v
 		}
 		fanCount := -1
-		if v, ret := nvml.DeviceGetNumFans(d); ret == nvml.SUCCESS {
-			fanCount = v
+		if v, err := d.NumFans(); err == nil {
+			fanCount = int(v)
 		}
 		minMW, maxMW, curMW := -1, -1, -1
-		if lo, hi, ret := nvml.DeviceGetPowerManagementLimitConstraints(d); ret == nvml.SUCCESS {
-			minMW, maxMW = int(lo), int(hi)
-			if cur, ret := nvml.DeviceGetPowerManagementLimit(d); ret == nvml.SUCCESS {
+		var minLim, maxLim uint32
+		if err := d.PowerManagementLimitConstraints(&minLim, &maxLim); err == nil {
+			minMW, maxMW = int(minLim), int(maxLim)
+			if cur, err := d.PowerManagementLimit(); err == nil {
 				curMW = int(cur)
 			}
 		}
@@ -350,15 +352,15 @@ func opGPUFanSpeed(args []string) (string, error) {
 		return "", fmt.Errorf("bad fan index %q", args[1])
 	}
 	return withGPU(args[0], func(d nvml.Device) (any, error) {
-		speed, ret := nvml.DeviceGetFanSpeed_v2(d, idx)
-		if ret != nvml.SUCCESS && idx == 0 {
+		speed, err := d.FanSpeedV2(uint32(idx))
+		if err != nil && idx == 0 {
 			// legacy API for fan 0
-			if legacy, retLegacy := nvml.DeviceGetFanSpeed(d); retLegacy == nvml.SUCCESS {
+			if legacy, legacyErr := d.FanSpeed(); legacyErr == nil {
 				return legacy, nil
 			}
 		}
-		if ret != nvml.SUCCESS {
-			return nil, nvmlError(fmt.Sprintf("unable to read fan %d speed", idx), ret)
+		if err != nil {
+			return nil, nvmlError(fmt.Sprintf("unable to read fan %d speed", idx), err)
 		}
 		return speed, nil
 	})
@@ -387,14 +389,14 @@ func opSetGPUFan(args []string) (string, error) {
 		return "", fmt.Errorf("speed %d out of range 0-100", pct)
 	}
 	_, err = withGPU(args[0], func(d nvml.Device) (any, error) {
-		if ret := nvml.DeviceSetFanControlPolicy(d, fanIdx, nvml.FAN_POLICY_MANUAL); ret != nvml.SUCCESS {
-			if ret == nvml.ERROR_NOT_SUPPORTED {
+		if err := d.SetFanControlPolicy(uint32(fanIdx), nvml.FanPolicyManual); err != nil {
+			if nvml.IsUnsupported(err) {
 				return nil, errors.New("not-supported")
 			}
-			return nil, nvmlError(fmt.Sprintf("unable to set manual fan control policy for GPU %d Fan %d", idx, fanIdx), ret)
+			return nil, nvmlError(fmt.Sprintf("unable to set manual fan control policy for GPU %d Fan %d", idx, fanIdx), err)
 		}
-		if ret := nvml.DeviceSetFanSpeed_v2(d, fanIdx, pct); ret != nvml.SUCCESS {
-			return nil, nvmlError(fmt.Sprintf("unable to set fan speed for GPU %d Fan %d to %d%%", idx, fanIdx, pct), ret)
+		if err := d.SetFanSpeed(uint32(fanIdx), uint32(pct)); err != nil {
+			return nil, nvmlError(fmt.Sprintf("unable to set fan speed for GPU %d Fan %d to %d%%", idx, fanIdx, pct), err)
 		}
 		return "", nil
 	})
@@ -412,8 +414,8 @@ func opReleaseGPUFan(args []string) (string, error) {
 		return "", fmt.Errorf("bad fan index %q", args[1])
 	}
 	_, err = withGPU(args[0], func(d nvml.Device) (any, error) {
-		if ret := nvml.DeviceSetFanControlPolicy(d, fanIdx, nvml.FAN_POLICY_TEMPERATURE_CONTINOUS_SW); ret != nvml.SUCCESS && ret != nvml.ERROR_NOT_SUPPORTED {
-			return nil, nvmlError(fmt.Sprintf("unable to set auto fan control policy for fan %d", fanIdx), ret)
+		if err := d.SetFanControlPolicy(uint32(fanIdx), nvml.FanPolicyTemperatureContinousSw); err != nil && !nvml.IsUnsupported(err) {
+			return nil, nvmlError(fmt.Sprintf("unable to set auto fan control policy for fan %d", fanIdx), err)
 		}
 		return "", nil
 	})
@@ -427,12 +429,12 @@ func opGPUThresholds(args []string) (string, error) {
 	}
 	return withGPU(args[0], func(d nvml.Device) (any, error) {
 		read := func(kind nvml.TemperatureThresholds) int {
-			if v, ret := nvml.DeviceGetTemperatureThreshold(d, kind); ret == nvml.SUCCESS {
+			if v, err := d.TemperatureThreshold(kind); err == nil {
 				return int(v)
 			}
 			return 0 // unsupported or unreadable: 0 means unknown
 		}
-		return fmt.Sprintf("%d %d", read(nvml.TEMPERATURE_THRESHOLD_SLOWDOWN), read(nvml.TEMPERATURE_THRESHOLD_SHUTDOWN)), nil
+		return fmt.Sprintf("%d %d", read(nvml.TemperatureThresholdSlowdown), read(nvml.TemperatureThresholdShutdown)), nil
 	})
 }
 
@@ -447,18 +449,14 @@ func opSetPowerLimit(args []string) (string, error) {
 		return "", fmt.Errorf("bad watt value %q", args[1])
 	}
 	return withGPU(args[0], func(d nvml.Device) (any, error) {
-		minMW, maxMW, ret := nvml.DeviceGetPowerManagementLimitConstraints(d)
-		if ret != nvml.SUCCESS {
-			return nil, nvmlError("unable to get power limit constraints", ret)
+		var minMW, maxMW uint32
+		if err := d.PowerManagementLimitConstraints(&minMW, &maxMW); err != nil {
+			return nil, nvmlError("unable to get power limit constraints", err)
 		}
-		limitMW := int64(watts) * 1000
-		if limitMW < int64(minMW) {
-			limitMW = int64(minMW)
-		} else if limitMW > int64(maxMW) {
-			limitMW = int64(maxMW)
-		}
-		if ret := nvml.DeviceSetPowerManagementLimit(d, uint32(limitMW)); ret != nvml.SUCCESS {
-			return nil, nvmlError(fmt.Sprintf("unable to set power limit to %d W", limitMW/1000), ret)
+		limitMW := max(int64(watts)*1000, int64(minMW))
+		limitMW = min(limitMW, int64(maxMW))
+		if err := d.SetPowerManagementLimit(uint32(limitMW)); err != nil {
+			return nil, nvmlError(fmt.Sprintf("unable to set power limit to %d W", limitMW/1000), err)
 		}
 		return strconv.FormatInt(limitMW/1000, 10), nil
 	})
@@ -472,20 +470,32 @@ func opKillGPUProcs(args []string) (string, error) {
 	return withGPU(args[0], func(d nvml.Device) (any, error) {
 		var pids []uint32
 		seen := make(map[uint32]bool)
-		for _, getter := range []func(nvml.Device) ([]nvml.ProcessInfo, nvml.Return){
-			nvml.DeviceGetComputeRunningProcesses,
-			nvml.DeviceGetGraphicsRunningProcesses,
+		for _, get := range []func(nvml.Device, []nvml.ProcessInfo) (int, error){
+			nvml.Device.ComputeRunningProcessesInto,
+			nvml.Device.GraphicsRunningProcessesInto,
 		} {
-			procs, ret := getter(d)
-			if ret == nvml.SUCCESS {
-				for _, p := range procs {
+			// The Into-style APIs need a caller-owned buffer; grow it by
+			// doubling until the driver accepts it, as go-nvml's slice
+			// getters did internally.
+			buf := make([]nvml.ProcessInfo, 1)
+			var n int
+			var err error
+			for {
+				n, err = get(d, buf)
+				if err == nil || !errors.Is(err, nvml.ErrInsufficientSize) {
+					break
+				}
+				buf = make([]nvml.ProcessInfo, len(buf)*2)
+			}
+			if err == nil {
+				for _, p := range buf[:n] {
 					if !seen[p.Pid] {
 						seen[p.Pid] = true
 						pids = append(pids, p.Pid)
 					}
 				}
-			} else if ret != nvml.ERROR_NOT_SUPPORTED {
-				return nil, nvmlError("unable to list GPU processes", ret)
+			} else if !nvml.IsUnsupported(err) {
+				return nil, nvmlError("unable to list GPU processes", err)
 			}
 		}
 		texts := make([]string, len(pids))
