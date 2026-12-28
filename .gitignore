@@ -26,3 +26,6 @@ go.work.sum
 .DS_Store
 curve-commander
 curve-commander-agent
+
+# config backups
+config.yaml.bak-*

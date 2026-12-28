@@ -159,6 +159,7 @@ func TestResolveCommand(t *testing.T) {
 		{"no args runs the daemon", nil, "daemon"},
 		{"empty args runs the daemon", []string{}, "daemon"},
 		{"--list-gpus", []string{"--list-gpus"}, "list-gpus"},
+		{"--port alone is daemon mode", []string{"--port"}, "daemon"},
 		{"--list-hwmon", []string{"--list-hwmon"}, "list-hwmon"},
 		{"--test-mode", []string{"--test-mode"}, "test-mode"},
 		{"-w", []string{"-w"}, "write-config"},

@@ -13,6 +13,7 @@ A lightweight Linux utility for monitoring hardware temperatures and controlling
   - [Listing hwmon devices (`--list-hwmon`)](#listing-hwmon-devices---list-hwmon)
   - [Listing powercap domains (`--list-powercap`)](#listing-powercap-domains---list-powercap)
   - [Auditioning fan sound (`--test-mode`)](#auditioning-fan-sound---test-mode)
+  - [HTTP API](#http-api)
 
 ## Requirements
 
@@ -395,6 +396,20 @@ curve-commander --test-mode
 ```
 
 Opens an interactive TUI listing every controllable gpu and hwmon fan channel the system exposes, with their current speed% and rpm readings. Select a row with up/down, type a speed % and press Enter to put it in manual control, or step it by 1% with `+`/`-`. `a` returns the selected row to automatic control; `q` (or Ctrl-C) quits and returns every touched channel to its startup control mode. When there are more rows than fit on screen, the list scrolls to keep the selected row visible (the footer shows the visible range). Device header rows are selectable too: typing a speed, stepping with `+`/`-`, or pressing `a` on a header acts on every channel of that device at once.
+
+### HTTP API
+
+The daemon serves a loopback-only JSON API on `127.0.0.1:21002`
+
+`--port N` overrides the port.
+
+| request                 | description                                                     |
+| ----------------------- | --------------------------------------------------------------- |
+| `GET /api/state`        | the live config as JSON plus the last monitoring cycle's state  |
+| `GET /api/sensors`      | the enumeration flags as JSON                                   |
+| `GET /api/stream`       | SSE telemetry per tick                                          |
+| `POST /api/config`      | validate + apply + persist a YAML body                          |
+| `POST /api/fans/manual` | manual fan override                                             |
 
 ### Validating and previewing a config (`--read-config`)
 

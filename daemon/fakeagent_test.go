@@ -130,6 +130,16 @@ func useFakeHwmonRoot(t *testing.T) string {
 	return dir
 }
 
+// useFakePowercapRoot does the same for fakePowercapClass.
+func useFakePowercapRoot(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	old := fakePowercapClass
+	fakePowercapClass = dir
+	t.Cleanup(func() { fakePowercapClass = old })
+	return dir
+}
+
 // setFakeHwmonRoot redirects fakeHwmonClass at an existing path (tests use it
 // for the missing-tree cases too).
 func setFakeHwmonRoot(t *testing.T, dir string) {

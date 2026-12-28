@@ -31,21 +31,21 @@ const (
 )
 
 type Config struct {
-	TimeToUpdate int `yaml:"update-ms"`
+	TimeToUpdate int `yaml:"update-ms" json:"update-ms"`
 	// SensorSamples is how many temperature readings are averaged within one
 	// update-ms window. 0/unset means 1, no smoothing.
-	SensorSamples int `yaml:"sensor-samples"`
+	SensorSamples int `yaml:"sensor-samples" json:"sensor-samples"`
 	// Sources is the optional named-source map: only needed for per-source
 	// behavior (smoothing) or a nickname.
-	Sources map[string]SourceSpec `yaml:"sources"`
+	Sources map[string]SourceSpec `yaml:"sources" json:"sources"`
 	// Curves has the optional named curve graphs: the temp→% shape can be shared
 	// by many fans. Resolved into the referencing fan at validation time.
-	Curves map[string]CurveGraph `yaml:"curves"`
+	Curves map[string]CurveGraph `yaml:"curves" json:"curves"`
 	// GPUs has card-level actions only (critical-temp, kill-processes,
 	// limit-power).
-	GPUs []CardAction `yaml:"gpus"`
+	GPUs []CardAction `yaml:"gpus" json:"gpus"`
 	// Fans is the flat fan list: either gpu: or hwmon: which physical fan(s) it drives.
-	Fans []FanConfig `yaml:"fans"`
+	Fans []FanConfig `yaml:"fans" json:"fans"`
 
 	// sourceList is the resolved, deduplicated list of distinct temperature
 	// sources every input references by index (fanInput.sourceIdx). Built
@@ -56,35 +56,35 @@ type Config struct {
 
 // CardAction holds the card-level actions for one NVIDIA GPU, Identified by NVML UUID
 type CardAction struct {
-	UUID string `yaml:"uuid"`
+	UUID string `yaml:"uuid" json:"uuid"`
 	// CriticalTemp: at or above this temperature the fans that follow this
 	// GPU go to 100%. reconcileCriticalTemp adjusts this at startup when the
 	// hardware reports thermal thresholds.
-	CriticalTemp int `yaml:"critical-temp"`
+	CriticalTemp int `yaml:"critical-temp" json:"critical-temp"`
 	// ShutdownTemp is the lowest hardware shutdown threshold NVML reported for
 	// this GPU (0 = unsupported), a temperature reading above it is rejected
 	// as a glitch. Set by reconcileCriticalTemp at startup.
-	ShutdownTemp int `yaml:"-"`
+	ShutdownTemp int `yaml:"-" json:"-"`
 	// KillProcesses opts into terminating GPU processes during emergency
 	// cooling. Off by default: killing processes can take down a desktop
 	// session, so it must be asked for explicitly.
-	KillProcesses bool `yaml:"kill-processes"`
+	KillProcesses bool `yaml:"kill-processes" json:"kill-processes"`
 	// PowerLimitW is the power limit in watts (NVML APIs take milliwatts);
 	// 0 (default) leaves the card's power limit untouched.
-	PowerLimitW int `yaml:"limit-power"`
+	PowerLimitW int `yaml:"limit-power" json:"limit-power"`
 }
 
 // CurveGraph is a named temp→% shape: the temperature ranges plus the curve
 // mode and gamma. Referenced by fans via curve-ref; resolved into the fan at
 // validation time
 type CurveGraph struct {
-	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges"`
+	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges" json:"temperature-ranges"`
 	// Curve: step (default), ramp, scurve or gcurve.
-	Curve string `yaml:"curve"`
+	Curve string `yaml:"curve" json:"curve"`
 	// Gamma is the exponent for "gcurve" only: < 1 front-loads speed (fans
 	// respond early), > 1 back-loads it (quiet until near the top). <= 0 means
 	// the default of 2. Ignored unless curve is "gcurve".
-	Gamma float64 `yaml:"gamma"`
+	Gamma float64 `yaml:"gamma" json:"gamma"`
 }
 
 // fanInput is one temperature input of a fan item: a source plus the curve
@@ -96,31 +96,31 @@ type CurveGraph struct {
 type fanInput struct {
 	// Source is a name from sources: or a bare address string:
 	// gpu:<uuid> | <hwmon-name>[@<device>]:tempN_input
-	Source string `yaml:"source"`
+	Source string `yaml:"source" json:"source"`
 	// CurveRef names a graph in curves: resolved into the inline curve keys
 	// at validation time. Mutually exclusive with inline curve keys.
-	CurveRef string `yaml:"curve-ref"`
+	CurveRef string `yaml:"curve-ref" json:"curve-ref"`
 	// Curve keys: the resolved temp→% shape of this input.
-	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges"`
-	Curve             string             `yaml:"curve"`
-	Gamma             float64            `yaml:"gamma"`
+	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges" json:"temperature-ranges"`
+	Curve             string             `yaml:"curve" json:"curve"`
+	Gamma             float64            `yaml:"gamma" json:"gamma"`
 	// FloorTemperature is the lowest temperature this input manages. Only when
 	// every sampled input is below its floor do the fans go to driver control.
-	FloorTemperature int `yaml:"floor-temperature"`
+	FloorTemperature int `yaml:"floor-temperature" json:"floor-temperature"`
 	// MinHoldW is the minimum drop, in watts, from the level at the last fan-
 	// speed raise this input caused that must be observed before a decrease is
 	// allowed. The power comes from this input's source: NVML board power for
 	// gpu: sources, the sysfs counter at the source's power: address otherwise.
-	MinHoldW int `yaml:"min-hold-w"`
+	MinHoldW int `yaml:"min-hold-w" json:"min-hold-w"`
 	// Runtime state below is set during validation/resolution and mutated
 	// while monitoring; never read from YAML.
-	sourceIdx int        `yaml:"-"` // index into config.sourceList
-	resolved  SourceSpec `yaml:"-"`
-	hwIdx     int        `yaml:"-"` // NVML device index of a gpu: source; -1 = unresolved
-	disabled  bool       `yaml:"-"` // source unresolvable/unreadable: contributes nothing
+	sourceIdx int        `yaml:"-" json:"-"` // index into config.sourceList
+	resolved  SourceSpec `yaml:"-" json:"-"`
+	hwIdx     int        `yaml:"-" json:"-"` // NVML device index of a gpu: source; -1 = unresolved
+	disabled  bool       `yaml:"-" json:"-"` // source unresolvable/unreadable: contributes nothing
 	// powerAtRaise is the W-gate state: source power in watts recorded when
 	// this input last raised the fan with a known power reading; 0 = never.
-	powerAtRaise int `yaml:"-"`
+	powerAtRaise int `yaml:"-" json:"-"`
 }
 
 // cardAction returns the gpus: card action matching this input's gpu: source,
@@ -181,58 +181,58 @@ func (in *fanInput) gateW(prevSpeed, proposed, curPower int) int {
 type FanConfig struct {
 	// GPU is the NVML UUID of the card whose fans this item drives; nil for
 	// hwmon items. Hwmon and GPU are mutually exclusive.
-	GPU *string `yaml:"gpu"`
+	GPU *string `yaml:"gpu" json:"gpu"`
 	// Hwmon is the hwmon device name (e.g. it8686_80060607) whose pwmN
 	// channels this item drives; nil for GPU items.
-	Hwmon *string `yaml:"hwmon"`
+	Hwmon *string `yaml:"hwmon" json:"hwmon"`
 	// Name is an optional human label for the logs: when set, log lines
 	// identifying this item say <name> instead of the positional fans[i]
 	// tag. Purely cosmetic: duplicates and empties are fine.
-	Name string `yaml:"name"`
+	Name string `yaml:"name" json:"name"`
 	// Channels selects the physical channels: NVML fan indices on GPU items
 	// (nil = all fans on the card; NVML indices are 0-based), 1-based pwmN
 	// file numbers on hwmon items. required; channel N drives pwmN, matching
 	// sysfs naming.
-	Channels []int `yaml:"channels"`
+	Channels []int `yaml:"channels" json:"channels"`
 	// Flat sugar for the single-input form: source:, curve-ref:, curve keys,
 	// floor-temperature: and min-hold-w:. Validation folds them into the one
 	// Inputs entry and zeroes them, so Inputs is the single source of truth.
-	Source            string             `yaml:"source"`
-	CurveRef          string             `yaml:"curve-ref"`
-	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges"`
-	Curve             string             `yaml:"curve"`
-	Gamma             float64            `yaml:"gamma"`
-	FloorTemperature  int                `yaml:"floor-temperature"`
-	MinHoldW          int                `yaml:"min-hold-w"`
+	Source            string             `yaml:"source" json:"source"`
+	CurveRef          string             `yaml:"curve-ref" json:"curve-ref"`
+	TemperatureRanges []TemperatureRange `yaml:"temperature-ranges" json:"temperature-ranges"`
+	Curve             string             `yaml:"curve" json:"curve"`
+	Gamma             float64            `yaml:"gamma" json:"gamma"`
+	FloorTemperature  int                `yaml:"floor-temperature" json:"floor-temperature"`
+	MinHoldW          int                `yaml:"min-hold-w" json:"min-hold-w"`
 	// Inputs holds every temperature input of this fan: one entry for the flat
 	// form (folded in at validation), or one per inputs: entry when mixing. The
 	// channels run at the max of the inputs' demanded speeds.
-	Inputs []fanInput `yaml:"inputs"`
+	Inputs []fanInput `yaml:"inputs" json:"inputs"`
 	// MinFanSpeed is the lowest fan speed % the daemon commands for any
 	// channel of this item. Many fans have a stall point below which the fan
 	// stops.
-	MinFanSpeed int `yaml:"min-fan-speed"`
+	MinFanSpeed int `yaml:"min-fan-speed" json:"min-fan-speed"`
 	// FanOffset optionally shifts the commanded speed of each channel by a
 	// fixed percentage, applied after curve evaluation with the min-fan-speed
 	// floor re-imposed. Extra entries are ignored, missing = 0.
-	FanOffset []int `yaml:"fan-offset"`
-	MinHoldS  int   `yaml:"min-hold-s"`
+	FanOffset []int `yaml:"fan-offset" json:"fan-offset"`
+	MinHoldS  int   `yaml:"min-hold-s" json:"min-hold-s"`
 	// Runtime fields below are startup-resolved; disabled items are never
 	// written. hwIdx is the NVML index of the item's gpu identity (which card's
 	// fans are driven), independent of where the inputs read temperature from.
-	hwIdx        int  `yaml:"-"`
-	channelCount int  `yaml:"-"`
-	disabled     bool `yaml:"-"`
+	hwIdx        int  `yaml:"-" json:"-"`
+	channelCount int  `yaml:"-" json:"-"`
+	disabled     bool `yaml:"-" json:"-"`
 	// hwmonDir is the resolved hwmon device directory base name (hwmonN) for
 	// hwmon items; "" otherwise. The agent turns it plus a channel number into
 	// the sysfs path; the daemon never builds one.
-	hwmonDir string `yaml:"-"`
+	hwmonDir string `yaml:"-" json:"-"`
 	// pwmEnableMemo tracks the sysfs manual-mode bookkeeping per channel: the
 	// value read from pwmN_enable before the first write (so shutdown can
 	// restore it) and whether enable=1 has been written yet. Index-aligned
 	// with Channels; nil for GPU items.
-	pwmEnableMemo []int  `yaml:"-"`
-	pwmManualSet  []bool `yaml:"-"`
+	pwmEnableMemo []int  `yaml:"-" json:"-"`
+	pwmManualSet  []bool `yaml:"-" json:"-"`
 }
 
 // sourceKind says how a temperature source is addressed.
@@ -253,12 +253,12 @@ const (
 // or a map with hwmon/file/smoothing/power, smoothing applies to the per-source
 // sample combine, power names an optional powercap:<domain> address for min-hold-w
 type SourceSpec struct {
-	Kind      sourceKind `yaml:"-"`
-	GPUUUID   string     `yaml:"-"`
-	Hwmon     string     `yaml:"-"`
-	File      string     `yaml:"-"`
-	Smoothing string     `yaml:"smoothing"`
-	Power     string     `yaml:"power"`
+	Kind      sourceKind `yaml:"-" json:"kind"`
+	GPUUUID   string     `yaml:"-" json:"gpu-uuid"`
+	Hwmon     string     `yaml:"-" json:"hwmon"`
+	File      string     `yaml:"-" json:"file"`
+	Smoothing string     `yaml:"smoothing" json:"smoothing"`
+	Power     string     `yaml:"power" json:"power"`
 }
 
 // describe is a short label for the source, used in log messages.
@@ -517,16 +517,16 @@ type TemperatureRange struct {
 	// ranges are contiguous by construction (the first starts at
 	// floor-temperature, each later one where the previous ends), so configs
 	// only need max.
-	MinTemperature int `yaml:"-"`
-	MaxTemperature int `yaml:"max"`
-	FanSpeed       int `yaml:"fan"`
-	Hysteresis     int `yaml:"hysteresis"`
+	MinTemperature int `yaml:"-" json:"min-temperature"`
+	MaxTemperature int `yaml:"max" json:"max"`
+	FanSpeed       int `yaml:"fan" json:"fan"`
+	Hysteresis     int `yaml:"hysteresis" json:"hysteresis"`
 	// HysteresisUp/HysteresisDown optionally override Hysteresis per
 	// direction. A nil pointer means "unset" and falls back to Hysteresis;
 	// an explicit value (including 0) is honored, so one direction can switch
 	// immediately even while the other keeps a deadband.
-	HysteresisUp   *int `yaml:"hysteresis-up"`
-	HysteresisDown *int `yaml:"hysteresis-down"`
+	HysteresisUp   *int `yaml:"hysteresis-up" json:"hysteresis-up"`
+	HysteresisDown *int `yaml:"hysteresis-down" json:"hysteresis-down"`
 }
 
 func (r TemperatureRange) hysteresisUp() int {
@@ -1380,11 +1380,22 @@ type daemonState struct {
 	criticalActive []bool
 	// floorAuto[fan row] records whether the fans were last left to
 	// driver/firmware control (temperature below floor-temperature).
-	floorAuto    []bool
+	floorAuto []bool
+	// manual[fan row][channel] is the GUI manual override speed % set via
+	// POST /api/fans/manual (-1 = no override). The monitoring loop skips
+	// overridden channels in its curve path; the override route writes the
+	// hardware itself. Overrides do not survive a config hot reload (a new
+	// daemonState is built), and critical-temp/floor policy still wins over
+	// them: an emergency is never bypassed by a stale override.
+	manual       [][]int
 	sources      []sourceRuntime      // parallel to config.sourceList
 	killAttempts map[uint32]time.Time // PID -> first SIGTERM time; see killGPUProcesses
 	hold         *speedHoldTracker
 	agentMu      sync.Mutex
+	// snapMu guards snap: the last monitoring cycle's row state, cloned for
+	// the GUI's /api/state handler to read from its own goroutine (see api.go).
+	snapMu sync.Mutex
+	snap   snapshot
 }
 
 // newDaemonState sizes all per-fan-row state from the resolved config: the
@@ -1404,6 +1415,7 @@ func newDaemonState(config Config, managedByIndex []int, fanCounts []int) *daemo
 		prevFanSpeeds:  make([][]int, rows),
 		criticalActive: make([]bool, rows),
 		floorAuto:      make([]bool, rows),
+		manual:         make([][]int, rows),
 		sources:        make([]sourceRuntime, len(config.sourceList)),
 		killAttempts:   make(map[uint32]time.Time),
 		hold:           newSpeedHoldTracker(holdS, rows, chans),
@@ -1413,8 +1425,10 @@ func newDaemonState(config Config, managedByIndex []int, fanCounts []int) *daemo
 	// gpu-backed rows to the NVML current speeds afterwards.
 	for i := range s.prevFanSpeeds {
 		s.prevFanSpeeds[i] = make([]int, chans[i])
+		s.manual[i] = make([]int, chans[i])
 		for c := range s.prevFanSpeeds[i] {
 			s.prevFanSpeeds[i][c] = -1
+			s.manual[i][c] = -1
 		}
 	}
 	return s
@@ -1969,6 +1983,9 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 		}
 
 		for c := range f.channelCount {
+			if s.manual[i][c] >= 0 {
+				continue // POST /api/fans/manual owns this channel; the route commands it
+			}
 			// The fan runs the max of its inputs' demanded speeds: each input
 			// translates its own source's temperature through its own curve, and
 			// whichever demands more cooling wins. Step-mode hysteresis inference
@@ -2003,6 +2020,9 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 			}
 		}
 	}
+
+	// Publish this cycle's row state for the GUI's /api/state reader.
+	s.recordSnapshot(temps, sampled)
 }
 
 // label identifies this fan item in log lines: the optional config name:
@@ -2490,13 +2510,13 @@ func readHwmonDirs(config Config) map[string]string {
 // pwmFanDevice is one hwmon device exposing pwmN control channels and/or
 // tempN_input files: what --write-config and --list-hwmon scan for.
 type pwmFanDevice struct {
-	Dir      string // the device's directory base name under the class path (e.g. hwmon11)
-	Name     string // hwmon device name (from the device's name file); "" when nameless
-	Device   string // bus-address discriminator; "" when absent
-	Channels []int  // sorted 1-based pwmN file numbers (channel N drives pwmN, matching sysfs)
-	Temps    []int  // sorted tempN numbers of the device's tempN_input files
-	Fans     []int  // sorted fanN numbers of the device's fanN_input tachometer files
-	TempFile string // lowest-numbered tempN_input file name, "" if none
+	Dir      string `json:"dir"`       // the device's directory base name under the class path (e.g. hwmon11)
+	Name     string `json:"name"`      // hwmon device name (from the device's name file); "" when nameless
+	Device   string `json:"device"`    // bus-address discriminator; "" when absent
+	Channels []int  `json:"channels"`  // sorted 1-based pwmN file numbers (channel N drives pwmN, matching sysfs)
+	Temps    []int  `json:"temps"`     // sorted tempN numbers of the device's tempN_input files
+	Fans     []int  `json:"fans"`      // sorted fanN numbers of the device's fanN_input tachometer files
+	TempFile string `json:"temp-file"` // lowest-numbered tempN_input file name, "" if none
 }
 
 // scanHwmonDevices lists every hwmonN directory under /sys/class/hwmon that
@@ -2615,13 +2635,13 @@ func listHwmon() int {
 	return 0
 }
 
-// listPowerCap implements the --list-powercap mode. The agent enumerates
-// powercap itself; the daemon never builds a path.
-func listPowerCap() int {
+// powercapDomains lists the powercap (RAPL) domain directory names under the
+// class root, via the agent's powercap-list op. The daemon never builds a path.
+func powercapDomains() []string {
 	payload, err := agent.do("powercap-list")
 	if err != nil {
-		fmt.Printf("No powercap domains found (%v).\n", err)
-		return 0
+		dedupedLog.logf("WARN: agent powercap list failed: %v", err)
+		return nil
 	}
 	var domains []string
 	for _, d := range strings.Split(payload, ";") {
@@ -2629,6 +2649,12 @@ func listPowerCap() int {
 			domains = append(domains, d)
 		}
 	}
+	return domains
+}
+
+// listPowerCap implements the --list-powercap mode.
+func listPowerCap() int {
+	domains := powercapDomains()
 	if len(domains) == 0 {
 		fmt.Println("No powercap domains found.")
 		return 0
@@ -2679,6 +2705,8 @@ const usageText = `usage: curve-commander [--list-gpus | --list-hwmon | --list-p
 
   (no flags)         run the daemon; reads config.yaml from the working
                      directory
+  --port N           daemon mode: serve the GUI JSON API on 127.0.0.1:N
+                     (default 21002)
   --test-mode        interactive TUI to audition fan sound: every controllable
                      fan channel (GPU + hwmon pwm) as a row; type a speed %, or
                      step with +/-, and listen. Stop the daemon service first.
@@ -2706,6 +2734,9 @@ func resolveCommand(args []string) string {
 		return "daemon"
 	}
 	switch args[0] {
+	case "--port":
+		// Daemon mode with an API port override; run() parses the value.
+		return "daemon"
 	case "--list-gpus":
 		return "list-gpus"
 	case "--list-hwmon":
@@ -3038,6 +3069,17 @@ func run() int {
 		return 2
 	}
 
+	// A bad --port is a usage error: fail before dialing the agent.
+	port := defaultAPIPort
+	if cmd == "daemon" {
+		var err error
+		port, err = apiPort(os.Args[1:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+	}
+
 	setupLogging()
 
 	// Every mode touches hardware, and this daemon never does: it dials the
@@ -3089,6 +3131,12 @@ func run() int {
 	// The live fleet: a hot reload swaps it between monitoring cycles.
 	var live atomic.Pointer[fleet]
 	live.Store(initial)
+
+	// The GUI's HTTP surface
+	if err := startAPI(&live, configPath, port); err != nil {
+		log.Printf("FATAL: %v", err)
+		return 1
+	}
 
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
