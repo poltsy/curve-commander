@@ -228,6 +228,8 @@ func dispatch(line string) (string, error) {
 		})
 	case "gpu-fan-speed":
 		return opGPUFanSpeed(args)
+	case "gpu-fan-rpm":
+		return opGPUFanRPM(args)
 	case "set-gpu-fan":
 		return opSetGPUFan(args)
 	case "release-gpu-fan":
@@ -363,6 +365,33 @@ func opGPUFanSpeed(args []string) (string, error) {
 			return nil, nvmlError(fmt.Sprintf("unable to read fan %d speed", idx), err)
 		}
 		return speed, nil
+	})
+}
+
+// opGPUFanRPM reads one fan's actual tachometer speed in RPM through NVML's
+// nvmlDeviceGetFanSpeedRPM (driver r570+/CUDA 12.8+). A driver without the
+// call answers exactly "not-supported" so the daemon can treat it as unknown
+// without log spam, the same sentinel opSetGPUFan uses.
+func opGPUFanRPM(args []string) (string, error) {
+	if len(args) != 2 {
+		return "", errors.New("expected 2 args: <gpu> <fan>")
+	}
+	fanIdx, ferr := strconv.Atoi(args[1])
+	if ferr != nil {
+		return "", fmt.Errorf("bad fan index %q", args[1])
+	}
+	if err := ensureNVML(); err != nil {
+		return "", err
+	}
+	if !nvml.HasDeviceGetFanSpeedRPM() {
+		return "", errors.New("not-supported")
+	}
+	return withGPU(args[0], func(d nvml.Device) (any, error) {
+		info := nvml.FanSpeedInfo{Version: nvml.FanSpeedInfoV1Version, Fan: uint32(fanIdx)}
+		if err := d.FanSpeedRPM(&info); err != nil {
+			return nil, nvmlError(fmt.Sprintf("unable to read fan %d RPM", fanIdx), err)
+		}
+		return info.Speed, nil
 	})
 }
 
@@ -608,9 +637,11 @@ func powercapReadOp(args []string) (string, error) {
 
 // opScanHwmon lists every hwmonN directory under /sys/class/hwmon that
 // exposes a name, pwm channels, temperature inputs or tachometer inputs.
-// Payload: one "dir\tname\tdevice\tchans,temps:fans" tuple per device, devices joined by
-// ";", in directory order. Fields are tab-separated because the device field
-// is a PCI ID (0000:00:18.3) or name that can contain colons.
+// Payload: one "dir\tname\tdevice\tchans,temps:fans\ttempLabels" tuple per
+// device, devices joined by ";", in directory order. Fields are tab-separated
+// because the device field is a PCI ID (0000:00:18.3) or name that can
+// contain colons. The tempLabels field is "N=label,N=label" pairs (the driver's
+// tempN_label contents, in temps order) and may be empty.
 func opScanHwmon(_ []string) (string, error) {
 	// The class root is the agent's to choose: any argument is ignored.
 	entries, err := os.ReadDir(hwmonClassPath)
@@ -631,23 +662,26 @@ func opScanHwmon(_ []string) (string, error) {
 		if target, err := os.Readlink(filepath.Join(dir, "device")); err == nil {
 			device = filepath.Base(target)
 		}
-		chans, temps, fans := scanHWMonFiles(dir)
+		chans, temps, fans, tempLabels := scanHWMonFiles(dir)
 		if name == "" && len(chans) == 0 && len(temps) == 0 && len(fans) == 0 {
 			continue
 		}
 		parts = append(parts, strings.Join([]string{
 			entry.Name(), name, device,
 			joinInts(chans), joinInts(temps), joinInts(fans),
+			joinTempLabels(temps, tempLabels),
 		}, "\t"))
 	}
 	return strings.Join(parts, ";"), nil
 }
 
-// scanHWMonFiles collects the pwmN, tempN_input and fanN_input numbers of one hwmon directory, sorted
-func scanHWMonFiles(dir string) (chans, temps, fans []int) {
+// scanHWMonFiles collects the pwmN, tempN_input and fanN_input numbers of one
+// hwmon directory, sorted, plus the contents of each tempN_label file it has
+// (keyed by temp input number; absent when the driver publishes no label).
+func scanHWMonFiles(dir string) (chans, temps, fans []int, tempLabels map[int]string) {
 	files, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	for _, f := range files {
 		fname := f.Name()
@@ -658,9 +692,19 @@ func scanHWMonFiles(dir string) (chans, temps, fans []int) {
 			}
 		}
 		if rest, ok := strings.CutPrefix(fname, "temp"); ok {
-			if base, suffix, ok := strings.Cut(rest, "_"); ok && suffix == "input" {
+			if base, suffix, ok := strings.Cut(rest, "_"); ok {
 				if n, err := strconv.Atoi(base); err == nil {
-					temps = append(temps, n)
+					switch suffix {
+					case "input":
+						temps = append(temps, n)
+					case "label":
+						if data, err := os.ReadFile(filepath.Join(dir, fname)); err == nil {
+							if tempLabels == nil {
+								tempLabels = make(map[int]string)
+							}
+							tempLabels[n] = sanitizeLabel(strings.TrimSpace(string(data)))
+						}
+					}
 				}
 			}
 		}
@@ -675,7 +719,25 @@ func scanHWMonFiles(dir string) (chans, temps, fans []int) {
 	slices.Sort(chans)
 	slices.Sort(temps)
 	slices.Sort(fans)
-	return chans, temps, fans
+	return chans, temps, fans, tempLabels
+}
+
+// sanitizeLabel replaces the payload's separators with spaces so a driver-
+// published label cannot corrupt the tab/comma-joined scan payload.
+func sanitizeLabel(label string) string {
+	return strings.NewReplacer("\t", " ", "\n", " ", "\r", " ").Replace(label)
+}
+
+// joinTempLabels encodes the tempN_label contents as "N=label" pairs in temps
+// order, comma-joined; temps the driver labels with nothing contribute nothing.
+func joinTempLabels(temps []int, labels map[int]string) string {
+	pairs := make([]string, 0, len(labels))
+	for _, n := range temps {
+		if label, ok := labels[n]; ok {
+			pairs = append(pairs, strconv.Itoa(n)+"="+label)
+		}
+	}
+	return strings.Join(pairs, ",")
 }
 
 func joinInts(values []int) string {

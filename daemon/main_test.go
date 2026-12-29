@@ -495,6 +495,50 @@ fans:
 	})
 }
 
+func TestLoadConfiguration_NamesWithSpacesAndUTF8(t *testing.T) {
+	// Fan names, curve (graph) names and source names are free text: spaces
+	// and non-ASCII must survive. Curve names are YAML map keys and source
+	// names are the inputs' source: lookup key, so all three forms are
+	// pinned here against the parser.
+	content := "update-ms: 5\n" +
+		"sources:\n" +
+		"  my sensor \U0001F321:\n" +
+		"    hwmon: fakefan\n" +
+		"    file: temp1_input\n" +
+		"curves:\n" +
+		"  my curve \U0001F4C8:\n" +
+		"    temperature-ranges:\n" +
+		"      - max: 80\n" +
+		"        fan: 50\n" +
+		"fans:\n" +
+		"  - hwmon: fakefan\n" +
+		"    name: \"\U0001F525 front fan \u00E9 \"\n" +
+		"    channels: [1]\n" +
+		"    inputs:\n" +
+		"      - source: my sensor \U0001F321\n" +
+		"        curve-ref: my curve \U0001F4C8\n"
+	config, err := loadConfiguration(createTempConfig(t, content))
+	if err != nil {
+		t.Fatalf("loadConfiguration failed: %v", err)
+	}
+	if len(config.Fans) != 1 {
+		t.Fatalf("got %d fans, want 1", len(config.Fans))
+	}
+	// The quoted fan name keeps its trailing space verbatim.
+	if got := config.Fans[0].Name; got != "\U0001F525 front fan \u00E9 " {
+		t.Errorf("fan name = %q, want the spaces and UTF-8 preserved", got)
+	}
+	// The curve-ref by a spaced, UTF-8 name expanded into the input's ranges.
+	in := config.Fans[0].Inputs[0]
+	if len(in.TemperatureRanges) != 1 || in.TemperatureRanges[0].MaxTemperature != 80 {
+		t.Errorf("curve-ref did not expand: %+v", in.TemperatureRanges)
+	}
+	// The source resolved by its spaced, UTF-8 name.
+	if in.sourceIdx < 0 {
+		t.Errorf("source %q did not resolve (sourceIdx = %d)", "my sensor \U0001F321", in.sourceIdx)
+	}
+}
+
 func TestLoadConfiguration_InvalidYAML(t *testing.T) {
 	// "a: b: c" is a YAML syntax error: mapping values are not allowed in this context.
 	_, err := loadConfiguration(createTempConfig(t, "update-ms: 5: 6"))
@@ -2263,7 +2307,7 @@ func TestReconcileCriticalTemp_RealHardware(t *testing.T) {
 	count := requireNVML(t)
 
 	config := Config{}
-	for i := 0; i < count; i++ {
+	for i := range count {
 		config.GPUs = append(config.GPUs, CardAction{
 			UUID:         fmt.Sprintf("test-%d", i),
 			CriticalTemp: 200, // deliberately above any hardware shutdown threshold
@@ -2459,11 +2503,12 @@ func TestParseSourceAddress(t *testing.T) {
 		{ref: "/sys/class/hwmon/hwmon0/temp1_input", wantOK: false}, // absolute paths are gone
 		{ref: "powercap:intel-rapl:0", wantOK: false},               // belongs in a power: field
 		{ref: "jc42@6-0018:temp1_input", kind: sourceHwmon, hwmon: "jc42@6-0018", file: "temp1_input", wantOK: true}, // device discriminator
-		{ref: "a:b:c", kind: sourceHwmon, hwmon: "a:b", file: "c", wantOK: true},                                     // name that itself contains ":"
-		{ref: "a:b:c:d", wantOK: false},            // too many parts
-		{ref: ":temp1_input", wantOK: false},       // empty hwmon name
-		{ref: "hwmon:", wantOK: false},             // empty filename
-		{ref: "hwmon::temp1_input", wantOK: false}, // empty middle segment
+		{ref: "k10temp@0000:00:18.3:Tccd1", kind: sourceHwmon, hwmon: "k10temp@0000:00:18.3", file: "Tccd1", wantOK: true}, // PCI discriminator + temp label
+		{ref: "k10temp@0000:00:18.3:temp1_input", kind: sourceHwmon, hwmon: "k10temp@0000:00:18.3", file: "temp1_input", wantOK: true},
+		{ref: "a:b:c", kind: sourceHwmon, hwmon: "a:b", file: "c", wantOK: true},       // only the last colon separates key from file
+		{ref: "a:b:c:d", kind: sourceHwmon, hwmon: "a:b:c", file: "d", wantOK: true},   // a PCI discriminator makes this legal; unknown keys fail at resolution, not parsing
+		{ref: ":temp1_input", wantOK: false},  // empty hwmon name
+		{ref: "hwmon:", wantOK: false},         // empty filename
 	}
 	for _, tt := range tests {
 		spec, err := parseSourceAddress(tt.ref)
@@ -2480,6 +2525,77 @@ func TestParseSourceAddress(t *testing.T) {
 		if err == nil {
 			t.Errorf("parseSourceAddress(%q) = %+v, want error", tt.ref, spec)
 		}
+	}
+}
+
+// The GUI's source dropdown offers k10temp@0000:00:18.3:Tccd1-style
+// addresses: a PCI device discriminator that itself contains colons. The
+// whole config must load and the label must resolve to its temp input.
+func TestLoadConfiguration_PCIAddressedHwmonSource(t *testing.T) {
+	fakeClass := useFakeHwmonRoot(t)
+	devDir := filepath.Join(fakeClass, "hwmon0")
+	if err := os.Mkdir(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"name":        "k10temp",
+		"temp1_input": "55000",
+		"temp1_label": "Tccd1",
+		"pwm1":        "0",
+	} {
+		if err := os.WriteFile(filepath.Join(devDir, name), []byte(content+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The scan's device field is the base name of the device symlink: a PCI
+	// address here is exactly the user's k10temp@0000:00:18.3 discriminator.
+	if err := os.Symlink("../../../0000:00:18.3", filepath.Join(devDir, "device")); err != nil {
+		t.Fatal(err)
+	}
+
+	config, err := loadConfiguration(createTempConfig(t, `update-ms: 5
+sensor-samples: 1
+fans:
+  - hwmon: k10temp@0000:00:18.3
+    channels: [1]
+    inputs:
+      - source: k10temp@0000:00:18.3:Tccd1
+        temperature-ranges:
+          - max: 60
+            fan: 20
+`))
+	if err != nil {
+		t.Fatalf("a PCI-addressed source must parse: %v", err)
+	}
+
+	hwmonDirs, hwmonLabels, err := resolveHwmonDirs(hwmonNamesInConfig(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := hwmonDirs["k10temp@0000:00:18.3"]; !ok {
+		t.Fatalf("resolveHwmonDirs = %v, want the PCI-addressed key", hwmonDirs)
+	}
+	resolveFanRows(&config, nil, hwmonDirs, hwmonLabels, nil)
+	if config.Fans[0].disabled {
+		t.Fatal("the fan should be enabled against the fake tree")
+	}
+	if in := config.Fans[0].Inputs[0]; in.disabled || in.sourceIdx < 0 {
+		t.Fatalf("the label source should resolve: disabled=%v sourceIdx=%d", in.disabled, in.sourceIdx)
+	}
+	state := newDaemonState(config, nil, nil)
+	wireSourceRuntimes(config, state, nil, hwmonDirs, hwmonLabels)
+
+	captureLogOutput(t, func() {
+		processDevices(config, state, false)
+	})
+
+	// 55°C is within the max-60 range at 20%: (20*255+50)/100 = 51.
+	got, err := agentInt("hwmon-pwm", "hwmon0", "1")
+	if err != nil {
+		t.Fatalf("reading pwm1: %v", err)
+	}
+	if got != 51 {
+		t.Errorf("pwm1 = %d, want 51 (20%%)", got)
 	}
 }
 
@@ -2980,7 +3096,7 @@ func TestWriteSysfsChannel_ToleratesMissingEnableFile(t *testing.T) {
 		t.Errorf("pwm1 after 50%% = (%d, %v), want 128", got, err)
 	}
 	// Restore is a no-op when there was no startup enable value to put back.
-	f.restoreSysfsEnable()
+	f.restoreSysfsEnable(nil)
 }
 
 func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
@@ -3014,7 +3130,7 @@ func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 	}
 
 	// Restore puts the memoized startup value back, undoing the flip.
-	f.restoreSysfsEnable()
+	f.restoreSysfsEnable(nil)
 	if got, err := agentInt("hwmon-pwm-enable", "hwmon0", "1"); err != nil || got != 2 {
 		t.Errorf("pwm1_enable after restore = (%d, %v), want 2", got, err)
 	}
@@ -3030,7 +3146,7 @@ func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 	if err := f3.writeSysfsChannel(0, 50); err != nil {
 		t.Fatalf("writeSysfsChannel: %v", err)
 	}
-	f3.restoreSysfsEnable()
+	f3.restoreSysfsEnable(nil)
 	if got, err := agentInt("hwmon-pwm-enable", "hwmon1", "1"); err != nil || got != 0 {
 		t.Errorf("pwm1_enable after restore = (%d, %v), want 0", got, err)
 	}
@@ -3050,7 +3166,7 @@ func TestWriteSysfsChannel_PercentScalingAndEnableMemo(t *testing.T) {
 	if err := f2.writeSysfsChannel(0, 100); err != nil {
 		t.Fatalf("writeSysfsChannel: %v", err)
 	}
-	f2.restoreSysfsEnable() // memo 1: nothing to restore, file keeps the 1
+	f2.restoreSysfsEnable(nil) // memo 1: nothing to restore, file keeps the 1
 	if got, err := agentInt("hwmon-pwm-enable", "hwmon2", "1"); err != nil || got != 1 {
 		t.Errorf("pwm1_enable after restore with memo 1 = (%d, %v), want unchanged 1", got, err)
 	}
@@ -3076,16 +3192,16 @@ func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	hwmonDirs, err := resolveHwmonDirs(hwmonNamesInConfig(config))
+	hwmonDirs, _, err := resolveHwmonDirs(hwmonNamesInConfig(config))
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolveFanRows(&config, nil, hwmonDirs, nil)
+	resolveFanRows(&config, nil, hwmonDirs, nil, nil)
 	if config.Fans[0].disabled {
 		t.Fatal("the hwmon fan should be enabled against the fake tree")
 	}
 	state := newDaemonState(config, nil, nil)
-	wireSourceRuntimes(config, state, nil, hwmonDirs)
+	wireSourceRuntimes(config, state, nil, hwmonDirs, nil)
 
 	captureLogOutput(t, func() {
 		processDevices(config, state, false)
@@ -3099,6 +3215,200 @@ func TestProcessDevices_HwmonSourceNeverCritical(t *testing.T) {
 	}
 	if got != 179 {
 		t.Errorf("pwm1 = %d, want 179 (70%%, rounded): an hwmon source must never trigger critical-temp", got)
+	}
+}
+
+// A fan input's source may name its temp input by the driver-published label
+// (the tempN_label file's content) instead of the tempN_input filename; a
+// label shared by several inputs of one device is ambiguous and disables it.
+func TestResolveFanInput_TempLabelSource(t *testing.T) {
+	fakeClass := useFakeHwmonRoot(t)
+	mkDev := func(dir string, files map[string]string) {
+		devDir := filepath.Join(fakeClass, dir)
+		if err := os.Mkdir(devDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for fname, content := range files {
+			if err := os.WriteFile(filepath.Join(devDir, fname), []byte(content+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// hwmon0 labels two inputs "Tctl" (ambiguous); hwmon1 labels one (unique).
+	mkDev("hwmon0", map[string]string{
+		"name": "it8686_80060607", "temp1_input": "45000", "temp1_label": "Tctl",
+		"temp3_input": "45000", "temp3_label": "Tctl",
+	})
+	mkDev("hwmon1", map[string]string{
+		"name": "k10temp", "temp1_input": "45000", "temp1_label": "Tctl",
+	})
+
+	config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\nsensor-samples: 1\nfans:\n"+
+		"  - hwmon: it8686_80060607\n    channels: [1]\n    source: it8686_80060607:Tctl\n"+
+		"    temperature-ranges:\n      - max: 40\n        fan: 10\n"+
+		"  - hwmon: k10temp\n    channels: [1]\n    source: k10temp:Tctl\n"+
+		"    temperature-ranges:\n      - max: 40\n        fan: 10\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hwmonDirs, hwmonLabels, err := resolveHwmonDirs(hwmonNamesInConfig(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hwmonLabels["k10temp"][1]; got != "Tctl" {
+		t.Errorf("hwmonLabels[k10temp][1] = %q, want Tctl", got)
+	}
+
+	resolveFanRows(&config, nil, hwmonDirs, hwmonLabels, nil)
+	if !config.Fans[0].disabled {
+		t.Error("the fan whose label matches two inputs should be disabled")
+	}
+	if config.Fans[1].disabled {
+		t.Error("the fan whose label matches one input should resolve")
+	}
+}
+
+// Manual mode outranks the floor: a channel under GUI manual control keeps
+// its override speed even when every source is below floor-temperature
+// (the floor would otherwise hand the channel back to firmware).
+func TestProcessDevices_ManualOverrideBeatsFloor(t *testing.T) {
+	fakeClass := useFakeHwmonRoot(t)
+	devDir := filepath.Join(fakeClass, "hwmon0")
+	if err := os.Mkdir(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"name":        "it8686_80060607",
+		"temp1_input": "30000",
+		"pwm1":        "0",
+		"pwm1_enable": "0",
+	} {
+		if err := os.WriteFile(filepath.Join(devDir, name), []byte(content+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\nsensor-samples: 1\nfans:\n  - hwmon: it8686_80060607\n    channels: [1]\n    source: it8686_80060607:temp1_input\n    floor-temperature: 50\n    temperature-ranges:\n      - max: 70\n        fan: 70\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hwmonDirs, _, err := resolveHwmonDirs(hwmonNamesInConfig(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveFanRows(&config, nil, hwmonDirs, nil, nil)
+	if config.Fans[0].disabled {
+		t.Fatal("the hwmon fan should be enabled against the fake tree")
+	}
+	state := newDaemonState(config, nil, nil)
+	wireSourceRuntimes(config, state, nil, hwmonDirs, nil)
+
+	// The GUI manual override: 40% on the only channel.
+	if !state.writeChannel(config, 0, 0, 40) {
+		t.Fatal("the manual write failed")
+	}
+	state.manual[0][0] = 40
+	state.prevFanSpeeds[0][0] = 40
+
+	out := captureLogOutput(t, func() {
+		processDevices(config, state, false)
+	})
+
+	// 30°C is below the 50°C floor: the floor branch would hand the channel
+	// back to firmware, but the manual override owns it. With every channel
+	// manual there is nothing to hand back, so the floor must not log the
+	// hand-over either.
+	if strings.Contains(out, "leaving fan(s) to driver/firmware control") {
+		t.Errorf("floor logged a hand-over it never made:\n%s", out)
+	}
+	if got, err := agentInt("hwmon-pwm-enable", "hwmon0", "1"); err != nil || got != 1 {
+		t.Errorf("pwm1_enable = (%d, %v), want 1: manual mode outranks the floor", got, err)
+	}
+	if got, err := agentInt("hwmon-pwm", "hwmon0", "1"); err != nil || got != 102 {
+		t.Errorf("pwm1 = (%d, %v), want 102 (40%% of 255, rounded)", got, err)
+	}
+
+	// Back above the floor, recovery must not claim the daemon "resumed"
+	// control it never handed over.
+	if err := os.WriteFile(filepath.Join(devDir, "temp1_input"), []byte("60000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out = captureLogOutput(t, func() {
+		processDevices(config, state, false)
+	})
+	if strings.Contains(out, "resuming manual fan control") {
+		t.Errorf("floor logged a resume of control it never held:\n%s", out)
+	}
+}
+
+// A GUI manual override outranks critical-temp: a channel under manual control
+// is not emergency-cooled even when its source reads at or above critical-temp,
+// and releasing the override lets the next cycle cool it.
+//
+// The card action is synthesized by tagging the input's resolved spec as a gpu
+// source: cardAction matches on that tag alone, so the emergency branch runs
+// without an NVIDIA card, the temperature source staying the fake hwmon one.
+func TestProcessDevices_ManualOverrideBeatsCriticalTemp(t *testing.T) {
+	fakeClass := useFakeHwmonRoot(t)
+	devDir := filepath.Join(fakeClass, "hwmon0")
+	if err := os.Mkdir(devDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"name":        "it8686_80060607",
+		"temp1_input": "95000",
+		"pwm1":        "0",
+		"pwm1_enable": "0",
+	} {
+		if err := os.WriteFile(filepath.Join(devDir, name), []byte(content+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	config, err := loadConfiguration(createTempConfig(t, "update-ms: 5\nsensor-samples: 1\ngpus:\n  - uuid: GPU-manual-test\n    critical-temp: 30\nfans:\n  - hwmon: it8686_80060607\n    channels: [1]\n    source: it8686_80060607:temp1_input\n    temperature-ranges:\n      - max: 70\n        fan: 70\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hwmonDirs, _, err := resolveHwmonDirs(hwmonNamesInConfig(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveFanRows(&config, nil, hwmonDirs, nil, nil)
+	if config.Fans[0].disabled {
+		t.Fatal("the hwmon fan should be enabled against the fake tree")
+	}
+	config.Fans[0].Inputs[0].resolved.Kind = sourceGPU
+	config.Fans[0].Inputs[0].resolved.GPUUUID = "GPU-manual-test"
+
+	state := newDaemonState(config, nil, nil)
+	wireSourceRuntimes(config, state, nil, hwmonDirs, nil)
+
+	// The GUI manual override: 40% on the only channel.
+	if !state.writeChannel(config, 0, 0, 40) {
+		t.Fatal("the manual write failed")
+	}
+	state.manual[0][0] = 40
+	state.prevFanSpeeds[0][0] = 40
+
+	captureLogOutput(t, func() {
+		processDevices(config, state, false)
+	})
+
+	// 95°C is at or above the 30°C critical-temp: emergency cooling would
+	// write 100% (255), but the manual override owns the channel.
+	if got, err := agentInt("hwmon-pwm", "hwmon0", "1"); err != nil || got != 102 {
+		t.Errorf("pwm1 = (%d, %v), want 102 (40%% of 255): manual mode outranks critical-temp", got, err)
+	}
+
+	// Releasing the override hands the channel back: the next cycle
+	// emergency-cools it.
+	state.manual[0][0] = -1
+	captureLogOutput(t, func() {
+		processDevices(config, state, false)
+	})
+	if got, err := agentInt("hwmon-pwm", "hwmon0", "1"); err != nil || got != 255 {
+		t.Errorf("pwm1 after release = (%d, %v), want 255 (100%% emergency)", got, err)
 	}
 }
 
@@ -3120,16 +3430,16 @@ func TestNamedFanLabelsTheLogs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hwmonDirs, err := resolveHwmonDirs(hwmonNamesInConfig(config))
+	hwmonDirs, _, err := resolveHwmonDirs(hwmonNamesInConfig(config))
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolveFanRows(&config, nil, hwmonDirs, nil)
+	resolveFanRows(&config, nil, hwmonDirs, nil, nil)
 	if config.Fans[0].disabled {
 		t.Fatal("the named fan should be enabled against the fake tree")
 	}
 	state := newDaemonState(config, nil, nil)
-	wireSourceRuntimes(config, state, nil, hwmonDirs)
+	wireSourceRuntimes(config, state, nil, hwmonDirs, nil)
 
 	out := captureLogOutput(t, func() {
 		processDevices(config, state, false)
@@ -3184,16 +3494,16 @@ fans:
 	if err != nil {
 		t.Fatal(err)
 	}
-	hwmonDirs, err := resolveHwmonDirs(hwmonNamesInConfig(config))
+	hwmonDirs, _, err := resolveHwmonDirs(hwmonNamesInConfig(config))
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolveFanRows(&config, nil, hwmonDirs, nil)
+	resolveFanRows(&config, nil, hwmonDirs, nil, nil)
 	if config.Fans[0].disabled {
 		t.Fatal("the mixed fan should be enabled against the fake tree")
 	}
 	state := newDaemonState(config, nil, nil)
-	wireSourceRuntimes(config, state, nil, hwmonDirs)
+	wireSourceRuntimes(config, state, nil, hwmonDirs, nil)
 
 	// 30°C maps to 20%, 90°C to 60%: max is 60% = 153 on the 0-255 contract.
 	captureLogOutput(t, func() { processDevices(config, state, false) })
@@ -3246,14 +3556,14 @@ func TestResolveHwmonDirs_DupWarnOnlyForUsedName(t *testing.T) {
 	log.SetOutput(&buf)
 	defer log.SetOutput(old)
 
-	if _, err := resolveHwmonDirs(nil); err != nil {
+	if _, _, err := resolveHwmonDirs(nil); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(buf.String(), "duplicate") {
 		t.Fatalf("unused duplicate warned about:\n%s", buf.String())
 	}
 	buf.Reset()
-	if _, err := resolveHwmonDirs(map[string]bool{"dup": true}); err != nil {
+	if _, _, err := resolveHwmonDirs(map[string]bool{"dup": true}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(buf.String(), "duplicate") {
@@ -3286,7 +3596,7 @@ func TestResolveHwmonDirs_FakeTree(t *testing.T) {
 		}
 	}
 
-	dirs, err := resolveHwmonDirs(nil)
+	dirs, _, err := resolveHwmonDirs(nil)
 	if err != nil {
 		t.Fatalf("resolveHwmonDirs: %v", err)
 	}
@@ -3312,7 +3622,7 @@ func TestResolveHwmonDirs_FakeTree(t *testing.T) {
 
 	// A missing class path yields an empty map, not an error.
 	setFakeHwmonRoot(t, filepath.Join(dir, "does-not-exist"))
-	dirs, err = resolveHwmonDirs(nil)
+	dirs, _, err = resolveHwmonDirs(nil)
 	if err != nil {
 		t.Errorf("resolveHwmonDirs on a missing tree: %v", err)
 	}
@@ -3384,7 +3694,7 @@ fans:
 		t.Error("killAttempts did not survive the reload")
 	}
 	// Shutdown on the reloaded fleet still restores firmware control.
-	f2.config.Fans[0].releaseToDriver()
+	f2.config.Fans[0].releaseToDriver(nil)
 	data, err := os.ReadFile(filepath.Join(devDir, "pwm1_enable"))
 	if err != nil {
 		t.Fatal(err)

@@ -22,6 +22,15 @@ function h(tag, attrs, ...kids) {
 }
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// A trash-can delete button. 'del-tr' flips curve cards to the top-right,
+// since the plot fills their bottom edge-to-edge)
+function trashButton(title, onclick, cls) {
+  const icon = h('svg', { class: 'trash-ico', viewBox: '0 0 16 16', width: '14', height: '14', 'aria-hidden': 'true' },
+    svgEl('path', { d: 'M2.5 4h11M6 4V2.5h4V4M4 4l.8 9.3a1 1 0 0 0 1 .9h4.4a1 1 0 0 0 1-.9L12 4M6.5 6.5v5.5M9.5 6.5v5.5' }));
+  return h('button', { class: cls, title, 'aria-label': title, onclick }, icon);
+}
+
 function svgEl(tag, attrs, text) {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
@@ -249,32 +258,48 @@ function renderHeader() {
   $('sensor-samples').value = model.sensorSamples;
 }
 
+const fill = (id, values) => {
+  const dl = $(id);
+  dl.replaceChildren(...values.map((v) => h('option', { value: v })));
+};
+
+// The display file name for one of a device's temp inputs: the driver-published
+// label (tempN_label) when that label names exactly one input of the device,
+// else the tempN_input filename. The daemon resolves labels the same way
+// (tempLabelN), so offering them here is safe.
+function tempFileNames(d) {
+  const labels = d['temp-labels'] || {};
+  const counts = Object.values(labels)
+    .reduce((m, l) => m.set(l, (m.get(l) || 0) + 1), new Map());
+  return (d.temps || []).map((n) => {
+    const label = labels[n];
+    return label && counts.get(label) === 1 ? label : `temp${n}_input`;
+  });
+}
+
 function renderDatalists() {
-  const fill = (id, values) => {
-    const dl = $(id);
-    dl.replaceChildren(...values.map((v) => h('option', { value: v })));
-  };
   fill('dl-hwmon', (sensors.hwmon || []).map((d) => (d.device ? `${d.name}@${d.device}` : d.name)).filter(Boolean));
   fill('dl-gpu', (sensors.gpus || []).map((g) => g.uuid));
-  fill('dl-tempfile', sensors.hwmon.flatMap((d) => (d.temps || []).map((n) => `temp${n}_input`))
-    .filter((v, i, a) => a.indexOf(v) === i));
   fill('dl-powercap', sensors.powercap || []);
   // Fan-input sources accept a named source OR a bare address, so the source
-  // datalist offers every device the agent sees, including chips and GPUs
-  // without controllable fans, which are still valid temperature sources.
+  // datalist offers every addressable hwmon device's temp inputs plus NVML
+  // GPUs. A temp input shows its driver-published label (tempN_label) when
+  // that label names exactly one input, else its filename.
   fill('dl-source', [
     ...model.sources.map((s) => s.name),
     ...(sensors.gpus || []).map((g) => `gpu:${g.uuid}`),
-    ...(sensors.hwmon || [])
-      .filter((d) => d.name || d.device)
-      .map((d) => `${d.name || ''}${d.device ? '@' + d.device : ''}:${d['temp-file'] || 'temp1_input'}`),
+    ...(sensors.hwmon || []).flatMap((d) => {
+      if (!d.name) return []; // nameless devices cannot be addressed from a config
+      const prefix = `${d.name}${d.device ? '@' + d.device : ''}`;
+      return tempFileNames(d).map((file) => `${prefix}:${file}`);
+    }),
   ]);
   fill('dl-curve', model.curves.map((c) => c.name));
 }
 
-function numInput(value, min, max, onchange) {
+function numInput(value, min, max, onchange, step) {
   return h('input', {
-    type: 'number', value, min: min ?? '', max: max ?? '',
+    type: 'number', value, min: min ?? '', max: max ?? '', step: step ?? 1,
     oninput: (e) => { onchange(e.target.valueAsNumber || 0); },
   });
 }
@@ -320,40 +345,56 @@ function curveCard(curve) {
   const redraw = () => drawCurvePlot(ref);
 
   const rebuildPoints = () => {
+    // Hysteresis only applies in step mode; the other modes hide the columns
+    const step = (curve.curve || 'step') === 'step';
+    // 'compact' shrinks the table to its columns (instead of stretching the
+    // two value columns across the whole card) and centers it, so the boxes
+    // sit adjacent like they do in step mode
+    pointsTable.className = 'points' + (step ? '' : ' compact');
     pointsTable.replaceChildren(
       h('tr', {}, h('td', { class: 'hint' }, 'max °C'), h('td', { class: 'hint' }, 'fan %'),
-        h('td', { class: 'hint' }, 'hyst'), h('td', { class: 'hint' }, 'hyst↑'),
-        h('td', { class: 'hint' }, 'hyst↓'), h('td', {})),
-      ...curve.ranges.map((r, i) => pointRow(curve, r, i, redraw)),
+        ...(step ? [h('td', { class: 'hint' }, 'hyst'), h('td', { class: 'hint' }, 'hyst↑'),
+          h('td', { class: 'hint' }, 'hyst↓')] : []),
+        h('td', {})),
+      ...curve.ranges.map((r, i) => pointRow(curve, r, i, redraw, step)),
     );
   };
   rebuildPoints();
 
   const kindSelect = h('select', {
-    onchange: (e) => { curve.curve = e.target.value; redraw(); },
+    onchange: (e) => {
+      curve.curve = e.target.value;
+      gammaFld.hidden = e.target.value !== 'gcurve';
+      rebuildPoints(); // step mode gets the hysteresis columns, the rest hide them
+    },
   }, ...['step', 'ramp', 'scurve', 'gcurve'].map((k) =>
     h('option', { value: k, selected: k === (curve.curve || 'step') }, k)));
 
-  const gammaInput = numInput(curve.gamma, 0.1, '', (v) => { curve.gamma = v; redraw(); });
+  // gamma is a continuous exponent: step=any (the native step=1 with a
+  // fractional min would flag values like 1.5 as invalid); min 0 because the
+  // 0 default means "use the daemon's 2", both ends treat it that way
+  const gammaInput = numInput(curve.gamma, 0, '', (v) => { curve.gamma = v; redraw(); }, 'any');
   // gamma only means something for gcurve, so hide the whole field otherwise
   const gammaFld = fld('gamma', gammaInput);
   gammaFld.hidden = curve.curve !== 'gcurve';
-  kindSelect.addEventListener('change', () => { gammaFld.hidden = kindSelect.value !== 'gcurve'; });
 
-  const nameInput = textInput(curve.name, { class: 'wide', placeholder: 'curve name' }, (v) => { curve.name = v; });
+  const nameInput = textInput(curve.name, { class: 'wide', placeholder: 'curve name' }, (v) => {
+    curve.name = v;
+    fill('dl-curve', model.curves.map((c) => c.name));
+  });
 
   return h('div', { class: 'card' },
     h('h3', {}, 'Curve'),
     h('div', { class: 'row' },
-      fld('name', nameInput), fld('kind', kindSelect), gammaFld,
-      h('button', {
-        class: 'danger tiny', title: 'delete this curve',
-        onclick: () => {
-          if (referers.length && !confirm(`"${curve.name}" is referenced by ${referers.length} input(s). Delete anyway? (the inputs will fail validation until re-pointed)`)) return;
-          model.curves.splice(model.curves.indexOf(curve), 1);
-          renderAll();
-        },
-      }, '✕')),
+      fld('name', nameInput),
+      // type + gamma wraps as one unit: in gcurve mode gamma never sits
+      // alone on its own row when name + type + gamma don't fit together
+      h('span', { class: 'type-gamma' }, fld('type', kindSelect), gammaFld),
+      trashButton('delete this curve', () => {
+        if (referers.length && !confirm(`"${curve.name}" is referenced by ${referers.length} input(s). Delete anyway? (the inputs will fail validation until re-pointed)`)) return;
+        model.curves.splice(model.curves.indexOf(curve), 1);
+        renderAll();
+      }, 'del del-tr')),
     pointsTable,
     h('div', { class: 'row' },
       h('button', { class: 'tiny', onclick: () => { curve.ranges.push({ max: 90, fan: 50, hyst: 0, up: null, down: null }); rebuildPoints(); redraw(); } }, '+ point'),
@@ -362,18 +403,17 @@ function curveCard(curve) {
   );
 }
 
-function pointRow(curve, r, i, redraw) {
+function pointRow(curve, r, i, redraw, step) {
   const set = (key, min) => (v) => { r[key] = v; redraw(); };
   return h('tr', {},
     h('td', {}, numInput(r.max, 1, '', set('max', 1))),
     h('td', {}, numInput(r.fan, 0, 100, set('fan'))),
-    h('td', {}, numInput(r.hyst, 0, '', set('hyst'))),
-    h('td', {}, optNumInput(r.up, (v) => { r.up = v; redraw(); })),
-    h('td', {}, optNumInput(r.down, (v) => { r.down = v; redraw(); })),
-    h('td', {}, h('button', {
-      class: 'danger tiny', title: 'remove point',
-      onclick: () => { curve.ranges.splice(i, 1); renderAll(); },
-    }, '✕')),
+    ...(step ? [
+      h('td', {}, numInput(r.hyst, 0, '', set('hyst'))),
+      h('td', {}, optNumInput(r.up, (v) => { r.up = v; redraw(); })),
+      h('td', {}, optNumInput(r.down, (v) => { r.down = v; redraw(); })),
+    ] : []),
+    h('td', {}, trashButton('remove point', () => { curve.ranges.splice(i, 1); renderAll(); }, 'danger tiny')),
   );
 }
 
@@ -383,7 +423,7 @@ const addSource = () => { model.sources.push({ name: '', kind: 'hwmon', hwmon: '
 
 function renderSources() {
   const box = $('sources');
-  box.replaceChildren(...model.sources.map(sourceCard));
+  box.replaceChildren(...model.sources.map((src, i) => sourceCard(src, i)));
   box.append(h('div', { class: 'card' },
     h('p', { class: 'hint' }, 'Named sources are optional, can be a bare addresses for fan inputs.'),
     h('button', { class: 'tiny', onclick: addSource }, '+ Source')));
@@ -397,7 +437,7 @@ function addCurve() {
   renderAll();
 }
 
-function sourceCard(src) {
+function sourceCard(src, i) {
   const nameInput = textInput(src.name, { class: 'wide', placeholder: 'name (used by source: refs)' }, (v) => { src.name = v; });
   const kindSelect = h('select', {
     onchange: (e) => { src.kind = e.target.value; renderAll(); },
@@ -408,11 +448,22 @@ function sourceCard(src) {
   let addrRow;
   if (src.kind === 'gpu') {
     addrRow = h('div', { class: 'row' },
-      fld('uuid', textInput(src.uuid, { class: 'wide', list: 'dl-gpu', placeholder: 'GPU-...' }, (v) => { src.uuid = v; })));
+      fld('GPU UUID', textInput(src.uuid, { class: 'wide', list: 'dl-gpu', placeholder: 'GPU-...' }, (v) => { src.uuid = v; })));
   } else {
+    // A temp file only exists on its own device, so this card gets a private
+    // datalist listing just the named device's temp inputs; it refills as the
+    // device field is typed, making a device/file mismatch unselectable.
+    const fileDl = h('datalist', { id: `dl-tf-${i}` });
+    const fillTemps = () => {
+      const dev = (sensors.hwmon || [])
+        .find((d) => (d.device ? `${d.name}@${d.device}` : d.name) === (src.hwmon || '').trim());
+      fileDl.replaceChildren(...(dev ? tempFileNames(dev) : []).map((v) => h('option', { value: v })));
+    };
+    fillTemps();
     addrRow = h('div', { class: 'row' },
-      fld('hwmon', textInput(src.hwmon, { class: 'wide', list: 'dl-hwmon', placeholder: 'name or name@device' }, (v) => { src.hwmon = v; })),
-      fld('file', textInput(src.file, { class: 'wide', list: 'dl-tempfile', placeholder: 'tempN_input' }, (v) => { src.file = v; }))); 
+      fld('device', textInput(src.hwmon, { class: 'wide', list: 'dl-hwmon', placeholder: 'name or name@device' }, (v) => { src.hwmon = v; fillTemps(); })),
+      fld('temp file', textInput(src.file, { class: 'wide', list: `dl-tf-${i}`, placeholder: 'tempN_input or label' }, (v) => { src.file = v; })),
+      fileDl);
   }
   const smoothing = h('select', { onchange: (e) => { src.smoothing = e.target.value; } },
     h('option', { value: '', selected: !src.smoothing }, 'default (median)'),
@@ -422,13 +473,11 @@ function sourceCard(src) {
 
   return h('div', { class: 'card' },
     h('h3', {}, 'Source'),
-    h('div', { class: 'row' }, fld('name', nameInput), fld('kind', kindSelect),
-      h('button', {
-        class: 'danger tiny', title: 'delete source',
-        onclick: () => { model.sources.splice(model.sources.indexOf(src), 1); renderAll(); },
-      }, '✕')),
+    h('div', { class: 'row' }, fld('name', nameInput), fld('type', kindSelect),
+      ),
     addrRow,
-    h('div', { class: 'row' }, fld('smoothing', smoothing), fld('power', power)),
+    h('div', { class: 'row' }, fld('smoothing', smoothing), fld('power', power),
+      trashButton('delete source', () => { model.sources.splice(model.sources.indexOf(src), 1); renderAll(); }, 'del')),
   );
 }
 
@@ -439,12 +488,12 @@ function renderGpus() {
   box.replaceChildren(...model.gpus.map((g, i) => h('div', { class: 'card' },
     h('h3', {}, `gpus[${i}]`),
     h('div', { class: 'row' },
-      h('label', {}, 'uuid'), textInput(g.uuid, { class: 'wide', list: 'dl-gpu' }, (v) => { g.uuid = v; }),
-      h('button', { class: 'danger tiny', onclick: () => { model.gpus.splice(i, 1); renderAll(); } }, '✕')),
+      h('label', {}, 'GPU UUID'), textInput(g.uuid, { class: 'wide', list: 'dl-gpu' }, (v) => { g.uuid = v; })),
     h('div', { class: 'row' },
-      h('label', {}, 'critical-temp'), numInput(g.criticalTemp || '', 1, '', (v) => { g.criticalTemp = v; }),
-      h('label', {}, 'limit-power'), numInput(g.limitPower || '', 0, '', (v) => { g.limitPower = v; }),
-      h('label', {}, h('input', { type: 'checkbox', checked: g.killProcesses, onchange: (e) => { g.killProcesses = e.target.checked; } }), ' kill-processes')),
+      h('label', {}, 'critical temp (°C)'), numInput(g.criticalTemp || '', 1, '', (v) => { g.criticalTemp = v; }),
+      h('label', {}, 'power limit (W)'), numInput(g.limitPower || '', 0, '', (v) => { g.limitPower = v; }),
+      h('label', {}, h('input', { type: 'checkbox', checked: g.killProcesses, onchange: (e) => { g.killProcesses = e.target.checked; } }), ' terminate GPU processes at critical temperature'),
+      trashButton('delete this card', () => { model.gpus.splice(i, 1); renderAll(); }, 'del')),
   )));
   box.append(h('div', { class: 'card' },
     h('p', { class: 'hint' }, 'GPU settings only (critical-temp, kill-processes, limit-power), fan speeds go on the fan cards.'),
@@ -499,29 +548,51 @@ function fanCard(fan, fanIdx) {
   }
 
   const tempEls = fan.inputs.map(() => h('span', { class: 'live-temp' }, '-'));
-  const speedEls = [];
+  const speedEls = [], rpmEls = [];
   const chans = intList(fan.channelsText);
   // A GPU item with no channels names drives all of the card's fans: size the
   // speed readouts from the sensor enumeration when the model can't know.
   const gpu = (sensors.gpus || []).find((g) => g.uuid === fan.gpu);
   const nChans = chans.length || (fan.gpu != null ? (gpu ? gpu['fan-count'] : 0) : 0);
-  for (let c = 0; c < nChans; c++) speedEls.push(h('span', { class: 'speed' }, '-'));
+  // Live readings as a table: one enumerated row per fan channel, pwm and rpm
+  // columns under their headers.
+  // The row's fan id is the configured channels entry when given, else the
+  // identity enumeration (NVML fan indices are 0-based, pwm numbers 1-based).
+  const liveRows = [];
+  for (let c = 0; c < nChans; c++) {
+    const id = chans.length ? String(chans[c]) : (fan.gpu != null ? String(c) : String(c + 1));
+    const speed = h('td', { class: 'num' }, '-');
+    const rpm = h('td', { class: 'num' }, '-');
+    speedEls.push(speed);
+    rpmEls.push(rpm);
+    liveRows.push(h('tr', {}, h('td', { class: 'hint' }, id), speed, rpm));
+  }
+  const liveTable = liveRows.length
+    ? h('table', { class: 'mincols' },
+        h('tr', {}, h('th', {}, 'fan'), h('th', {}, 'current pwm %'), h('th', {}, 'fan rpm')),
+        ...liveRows)
+    : null;
   const critBadge = h('span', { class: 'badge', title: 'emergency (critical-temp) cooling' }, 'critical');
   const floorBadge = h('span', { class: 'badge warn', title: 'left to driver/firmware control (below floor)' }, 'floor-auto');
 
   const inputsBox = h('div', {});
   const rebuildInputs = () => {
     inputsBox.replaceChildren(
-      ...fan.inputs.map((in_, ii) => h('div', { class: 'subcard' },
+      ...fan.inputs.map((in_, ii) => h('div', { class: 'subcard del-br' },
         h('div', { class: 'row' },
           fld('source', textInput(in_.source, { class: 'wide', list: 'dl-source', placeholder: 'source name or bare address' }, (v) => { in_.source = v; })),
+          // NB: .subcard .fld is basis-0 (index.html) so this row never wraps
           tempEls[ii],
-          h('button', { class: 'danger tiny', title: 'remove input', onclick: () => { fan.inputs.splice(ii, 1); renderAll(); } }, '✕')),
+          trashButton('remove input', () => { fan.inputs.splice(ii, 1); renderAll(); }, 'del del-br')),
         h('div', { class: 'row' },
-          fld('curve-ref', textInput(in_.curveRef, { class: 'wide', list: 'dl-curve', placeholder: 'curve name' }, (v) => { in_.curveRef = v; })),
-          fld('floor-temp', numInput(in_.floorTemp || '', 0, '', (v) => { in_.floorTemp = v; })),
-          fld('min-hold-w', numInput(in_.minHoldW || '', 0, '', (v) => { in_.minHoldW = v; })))),
-      ),
+          fld('curve', textInput(in_.curveRef, { class: 'wide', list: 'dl-curve', placeholder: 'curve name' }, (v) => { in_.curveRef = v; }))),
+        h('table', { class: 'mincols' },
+          h('tr', {}, h('th', {}, 'floor temp'), h('th', {}, 'min hold')),
+          h('tr', {},
+            h('td', {}, numInput(in_.floorTemp || '', 0, '', (v) => { in_.floorTemp = v; }), h('span', { class: 'unit' }, '°C')),
+            h('td', {}, numInput(in_.minHoldW || '', 0, '', (v) => { in_.minHoldW = v; }), h('span', { class: 'unit' }, 'W'))),
+        ),
+      )),
       h('button', { class: 'tiny', onclick: () => { fan.inputs.push({ source: '', curveRef: '', floorTemp: 0, minHoldW: 0 }); renderAll(); } }, '+ input'),
     );
   };
@@ -545,34 +616,39 @@ function fanCard(fan, fanIdx) {
     else { manualStatus.textContent = (await r.json()).error || `HTTP ${r.status}`; manualStatus.className = 'err'; }
   };
 
-  const ref = { fan: fanIdx, tempEls, speedEls, critBadge, floorBadge };
+  const ref = { fan: fanIdx, tempEls, speedEls, rpmEls, critBadge, floorBadge };
   refs.fans.push(ref);
 
-  return h('div', { class: 'card' },
-    h('h3', {}, fanLabel(fan, fanIdx)),
+  // The heading doubles as the fan-label editor: contenteditable plaintext-only,
+  // styled to read as plain type (dim :empty hint + focus ring live in CSS).
+  const heading = h('h3', {
+    contenteditable: 'plaintext-only', spellcheck: 'false', title: 'click to name this fan',
+    oninput: () => { fan.name = heading.textContent; },
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); heading.blur(); } },
+  }, fan.name);
+  return h('div', { class: 'card fan-card' },
+    heading,
     h('div', { class: 'row' },
-      fld('identity', identity),
-      fld('label', textInput(fan.name, { class: 'wide', placeholder: 'optional name' }, (v) => { fan.name = v; })),
-      h('button', {
-        class: 'danger tiny', title: 'delete fan',
-        onclick: () => { if (confirm(`Delete ${fanLabel(fan, fanIdx)}?`)) { model.fans.splice(fanIdx, 1); renderAll(); } },
-      }, '✕')),
+      fld('device', identity)),
     h('div', { class: 'row' },
-      h('label', {}, 'badges'), critBadge, floorBadge),
-    h('div', { class: 'row' },
+      h('label', {}, 'status'), critBadge, floorBadge),
+    h('div', { class: 'row paired' },
       fld('channels', textInput(fan.channelsText, { class: 'wide', placeholder: fan.gpu != null ? 'NVML fan indices (0-based, empty = all)' : '1-based pwmN numbers' }, (v) => { fan.channelsText = v; })),
-      fld('min-fan-speed', numInput(fan.minFanSpeed || '', 0, 100, (v) => { fan.minFanSpeed = v; }))),
-    h('div', { class: 'row' },
-      fld('fan-offset', textInput(fan.fanOffsetText, { class: 'wide', placeholder: 'per-channel %, comma-separated' }, (v) => { fan.fanOffsetText = v; })),
-      fld('min-hold-s', numInput(fan.minHoldS || '', 0, '', (v) => { fan.minHoldS = v; }))),
+      fld('fan offset', textInput(fan.fanOffsetText, { class: 'wide', placeholder: 'per-channel %, comma-separated' }, (v) => { fan.fanOffsetText = v; }))),
+    h('table', { class: 'mincols' },
+      h('tr', {}, h('th', {}, 'minimum pwm'), h('th', {}, 'minimum hold')),
+      h('tr', {},
+        h('td', {}, numInput(fan.minFanSpeed || '', 0, 100, (v) => { fan.minFanSpeed = v; }), h('span', { class: 'unit' }, '%')),
+        h('td', {}, numInput(fan.minHoldS || '', 0, '', (v) => { fan.minHoldS = v; }), h('span', { class: 'unit' }, 'sec'))),
+    ),
     inputsBox,
+    liveTable,
     h('div', { class: 'row' },
-      h('label', {}, 'manual'), manualSpeed,
+      h('label', {}, 'manual override'), manualSpeed,
       h('button', { class: 'tiny', onclick: () => manual(false) }, 'Set'),
       h('button', { class: 'tiny', onclick: () => manual(true) }, 'Release'),
       manualStatus,
-      // grouped so it wraps as one unit, never splitting "commanded" from the %
-      h('span', { class: 'fld' }, h('span', { class: 'hint' }, 'commanded:'), ...speedEls)),
+      trashButton('delete fan', () => { if (confirm(`Delete ${fanLabel(fan, fanIdx)}?`)) { model.fans.splice(fanIdx, 1); renderAll(); } }, 'del')),
   );
 }
 
@@ -610,9 +686,16 @@ function updateLive() {
       if (!el) return;
       el.textContent = row > 0 && (live.sampled || [])[row] ? `${live.temps[row]}°C` : '-';
     });
-    const speeds = (live['prev-fan-speeds'] || [])[ref.fan] || [];
+    // Show prev-commanded, the value the daemon actually wrote to the wire:
+    // offsets and floors apply only once the config is applied, and a manual
+    // override writes its speed verbatim.
+    const speeds = (live['prev-commanded'] || [])[ref.fan] || [];
     ref.speedEls.forEach((el, c) => {
-      el.textContent = speeds[c] >= 0 ? `${speeds[c]}%` : '-';
+      el.textContent = speeds[c] >= 0 ? `${speeds[c]}` : '-';
+    });
+    const rpms = (live['fan-rpms'] || [])[ref.fan] || [];
+    ref.rpmEls.forEach((el, c) => {
+      el.textContent = rpms[c] >= 0 ? `${rpms[c]}` : '-';
     });
     ref.critBadge.className = 'badge' + ((live['critical-active'] || [])[ref.fan] ? ' on' : '');
     ref.floorBadge.className = 'badge warn' + ((live['floor-auto'] || [])[ref.fan] ? ' on' : '');
@@ -641,17 +724,20 @@ function plotScales(ref) {
 function drawCurvePlot(ref) {
   const { plot } = ref;
   const { w, h, left, right, top, bottom } = PLOT;
-  plot.replaceChildren();
+  // Never drop the dots group. The persistent dots keep their DOM position,
+  // so each redraw's grid/path elements insert beneath them.
+  for (const el of [...plot.childNodes]) if (el !== ref.dots) el.remove();
+  const add = (el) => plot.insertBefore(el, ref.dots.parentNode === plot ? ref.dots : null);
   const s = plotScales(ref);
 
   for (const v of [0, 25, 50, 75, 100]) {
-    plot.append(svgEl('line', { class: 'grid', x1: left, x2: w - right, y1: s.y(v), y2: s.y(v) }));
-    plot.append(svgEl('text', { x: 4, y: s.y(v) + 3 }, `${v}%`));
+    add(svgEl('line', { class: 'grid', x1: left, x2: w - right, y1: s.y(v), y2: s.y(v) }));
+    add(svgEl('text', { x: 4, y: s.y(v) + 3 }, `${v}%`));
   }
   const step = s.xMax <= 100 ? 20 : Math.ceil(s.xMax / 5 / 10) * 10;
   for (let t = 0; t <= s.xMax; t += step) {
-    plot.append(svgEl('line', { class: 'grid', x1: s.x(t), x2: s.x(t), y1: top, y2: h - bottom }));
-    plot.append(svgEl('text', { x: s.x(t) - 8, y: h - 6 }, `${t}°`));
+    add(svgEl('line', { class: 'grid', x1: s.x(t), x2: s.x(t), y1: top, y2: h - bottom }));
+    add(svgEl('text', { x: s.x(t) - 8, y: h - 6 }, `${t}°`));
   }
 
   // The shape: one sample per pixel column, so step-mode jumps read vertical.
@@ -661,8 +747,8 @@ function drawCurvePlot(ref) {
     const v = Math.max(0, Math.min(100, evalCurve(t, ref.curve.ranges, ref.curve.curve, ref.curve.gamma)));
     d += `${px ? 'L' : 'M'}${(left + px).toFixed(1)},${s.y(v).toFixed(1)}`;
   }
-  plot.append(svgEl('path', { class: 'curve', d }));
-  plot.append(ref.dots);
+  add(svgEl('path', { class: 'curve', d }));
+  if (ref.dots.parentNode !== plot) plot.append(ref.dots);
 
   // Draggable control points: x sets max °C (clamped between neighbours),
   // y sets fan %. The circles persist across redraws (a drag only repositions
@@ -687,7 +773,8 @@ function drawCurvePlot(ref) {
       const temp = Math.round(sc.invX((e.clientX - box.left) * scale));
       const fanV = Math.round(Math.max(0, Math.min(100, sc.invY((e.clientY - box.top) * scale))));
       const lo = i > 0 ? ref.curve.ranges[i - 1].max + 1 : 0;
-      const hi = i < ref.curve.ranges.length - 1 ? ref.curve.ranges[i + 1].max - 1 : Infinity;
+      // Right edge caps at 125°C
+      const hi = i < ref.curve.ranges.length - 1 ? ref.curve.ranges[i + 1].max - 1 : 125;
       r.max = Math.max(lo, Math.min(hi, temp));
       r.fan = fanV;
       drawCurvePlot(ref);
@@ -744,7 +831,7 @@ async function applyConfig() {
     return;
   }
   if (r.ok) {
-    banner('Applied: the daemon persisted config.yaml and the settings are live.', 'ok');
+    banner('Applied: new settings are live.', 'ok');
     await reload();
   } else {
     let msg = `HTTP ${r.status}`;
@@ -769,6 +856,21 @@ async function refreshSensors() {
   } catch { /* the page still works off the config model alone */ }
   sensors = { hwmon: sensors.hwmon || [], gpus: sensors.gpus || [], powercap: sensors.powercap || [] };
 }
+
+/* Theme: follow the browser's light/dark setting (dark when it cannot be
+   determined); the 💡 button pins an explicit choice in localStorage. */
+const systemPrefersLight = () =>
+  typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: light)').matches;
+const followSystemTheme = () => {
+  if (!localStorage.getItem('theme')) document.documentElement.dataset.theme = systemPrefersLight() ? 'light' : 'dark';
+};
+followSystemTheme();
+matchMedia?.('(prefers-color-scheme: light)')?.addEventListener?.('change', followSystemTheme);
+$('theme-toggle').addEventListener('click', () => {
+  document.documentElement.dataset.theme =
+    document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  localStorage.setItem('theme', document.documentElement.dataset.theme);
+});
 
 $('add-curve').addEventListener('click', addCurve);
 $('add-source').addEventListener('click', addSource);

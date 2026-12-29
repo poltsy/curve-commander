@@ -4,7 +4,7 @@ package main
 // config and the last monitoring cycle's row state as JSON.
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +39,13 @@ type snapshot struct {
 	// PrevFanSpeeds[fan row][channel] is the last commanded speed, config
 	// space (fan-offsets excluded).
 	PrevFanSpeeds [][]int `json:"prev-fan-speeds"`
+	// PrevCommanded[fan row][channel] is the last value actually written to
+	// the hardware (fan-offsets applied; a manual override writes verbatim).
+	PrevCommanded [][]int `json:"prev-commanded"`
+	// FanRPMs[fan row][channel] is the last cycle's actual tach reading, -1
+	// when the chip does not expose one (NVML rows: nvmlDeviceGetFanSpeedRPM;
+	// hwmon rows: the sysfs fan%d_input).
+	FanRPMs [][]int `json:"fan-rpms"`
 	// CriticalActive/FloorAuto[fan row] say whether the row is in emergency
 	// cooling or was last left to driver/firmware control.
 	CriticalActive []bool `json:"critical-active"`
@@ -58,10 +65,20 @@ func (s *daemonState) recordSnapshot(temps []int, sampled []bool) {
 	for i := range speeds {
 		speeds[i] = slices.Clone(s.prevFanSpeeds[i])
 	}
+	commanded := make([][]int, len(s.prevCommanded))
+	for i := range commanded {
+		commanded[i] = slices.Clone(s.prevCommanded[i])
+	}
+	rpms := make([][]int, len(s.fanRPMs))
+	for i := range rpms {
+		rpms[i] = slices.Clone(s.fanRPMs[i])
+	}
 	snap := snapshot{
 		Temps:          slices.Clone(temps),
 		Sampled:        slices.Clone(sampled),
 		PrevFanSpeeds:  speeds,
+		PrevCommanded: commanded,
+		FanRPMs:        rpms,
 		CriticalActive: slices.Clone(s.criticalActive),
 		FloorAuto:      slices.Clone(s.floorAuto),
 		// Immutable after newDaemonState: no clone needed, same as the struct.
@@ -92,6 +109,11 @@ func (s *daemonState) setSnapshotSpeed(row, dim, pct int) {
 	speeds := slices.Clone(s.snap.PrevFanSpeeds[row])
 	speeds[dim] = pct
 	s.snap.PrevFanSpeeds[row] = speeds
+	if dim < len(s.snap.PrevCommanded[row]) {
+		commanded := slices.Clone(s.snap.PrevCommanded[row])
+		commanded[dim] = pct
+		s.snap.PrevCommanded[row] = commanded
+	}
 }
 
 // stateResponse is the /api/state payload: the live config (the same struct
@@ -124,6 +146,10 @@ type gpuSensor struct {
 	MinPowerW int    `json:"min-power-w"`
 	MaxPowerW int    `json:"max-power-w"`
 	CurPowerW int    `json:"cur-power-w"`
+	// FanRPMs[channel] is each fan's actual tach reading in RPM, parallel to
+	// FanCount; nil when the card has no controllable fans, -1 entries where
+	// the driver does not answer nvmlDeviceGetFanSpeedRPM.
+	FanRPMs []int `json:"fan-rpms"`
 }
 
 // gpuSensors enumerates the GPUs for /api/sensors, mirroring the
@@ -161,6 +187,13 @@ func gpuSensors() []gpuSensor {
 		if v, err := agentInt("gpu-temp", strconv.Itoa(i)); err == nil {
 			g.TempC = v
 		}
+		for f := range fanCount {
+			rpm := -1
+			if v, err := agentInt("gpu-fan-rpm", strconv.Itoa(i), strconv.Itoa(f)); err == nil {
+				rpm = v
+			}
+			g.FanRPMs = append(g.FanRPMs, rpm)
+		}
 		sensors = append(sensors, g)
 	}
 	return sensors
@@ -191,7 +224,7 @@ func newAPIMux(live *atomic.Pointer[fleet], configPath string) http.Handler {
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		f := live.Load()
-		if err := json.NewEncoder(w).Encode(stateResponse{
+		if err := json.MarshalWrite(w, stateResponse{
 			Config: f.config,
 			State:  f.state.liveSnapshot(),
 		}); err != nil {
@@ -202,7 +235,7 @@ func newAPIMux(live *atomic.Pointer[fleet], configPath string) http.Handler {
 	})
 	mux.HandleFunc("GET /api/sensors", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if err := json.NewEncoder(w).Encode(sensorsResponse{
+		if err := json.MarshalWrite(w, sensorsResponse{
 			Hwmon:    scanHwmonDevices(),
 			GPUs:     gpuSensors(),
 			Powercap: powercapDomains(),
@@ -215,9 +248,8 @@ func newAPIMux(live *atomic.Pointer[fleet], configPath string) http.Handler {
 	mux.Handle("GET /", http.FileServerFS(webFS))
 	mux.HandleFunc("POST /api/fans/manual", func(w http.ResponseWriter, r *http.Request) {
 		var req manualFanRequest
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&req); err != nil {
+		body := http.MaxBytesReader(w, r.Body, 1<<16)
+		if err := json.UnmarshalRead(body, &req, json.RejectUnknownMembers(true)); err != nil {
 			writeAPIError(w, http.StatusBadRequest, err)
 			return
 		}
@@ -290,8 +322,8 @@ type manualFanRequest struct {
 // override and the speed bookkeeping never race a cycle; the loop itself
 // skips overridden channels (see processDevices). An applied override is
 // immediate and lasts until released or the config is hot-reloaded (which
-// builds a fresh daemonState); critical-temp and floor policy still win
-// over it.
+// builds a fresh daemonState); the override outranks critical-temp and
+// floor policy.
 func applyManualFan(f *fleet, req manualFanRequest) error {
 	config := f.config
 	if req.Fan < 0 || req.Fan >= len(config.Fans) {
@@ -324,6 +356,7 @@ func applyManualFan(f *fleet, req manualFanRequest) error {
 			}
 			s.manual[req.Fan][dim] = -1
 			s.prevFanSpeeds[req.Fan][dim] = -1
+			s.prevCommanded[req.Fan][dim] = -1
 			s.setSnapshotSpeed(req.Fan, dim, -1)
 			continue
 		}
@@ -332,6 +365,7 @@ func applyManualFan(f *fleet, req manualFanRequest) error {
 		}
 		s.manual[req.Fan][dim] = *req.Speed
 		s.prevFanSpeeds[req.Fan][dim] = *req.Speed
+		s.prevCommanded[req.Fan][dim] = *req.Speed
 		s.setSnapshotSpeed(req.Fan, dim, *req.Speed)
 	}
 	return nil
@@ -356,7 +390,7 @@ func releaseManualChannel(f *fleet, fanRow, dim int) error {
 func writeAPIError(w http.ResponseWriter, status int, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	if encErr := json.NewEncoder(w).Encode(struct {
+	if encErr := json.MarshalWrite(w, struct {
 		Error string `json:"error"`
 	}{err.Error()}); encErr != nil {
 		log.Printf("ERROR: writing API error response: %v", encErr)

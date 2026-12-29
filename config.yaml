@@ -5,6 +5,8 @@ sensor-samples: 3
 
 # shared temperature source; any fan's source: can be a bare address:
 # gpu:<uuid> | <hwmon-name>[@<device>]:tempN_input
+# the file part may also be a driver-published temp label (tempN_label file's
+# content) when it names exactly one input of that device, e.g. k10temp:Tctl
 sources:
    cpu:
      hwmon: k10temp     # device name: contents of /sys/class/hwmon/hwmon*/name

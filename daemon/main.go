@@ -308,7 +308,9 @@ func (s SourceSpec) suppliesPower() bool {
 // gpu:<uuid> | <hwmon-name>[@<device>]:tempN_input
 // unqualified bare filename has no context to resolve against and is rejected
 // the optional @<device> discriminator picks one instance when several hwmon
-// chips share the same name
+// chips share the same name. The file part may also be a driver-published
+// temp label (tempN_label content); resolveFanInput resolves it to its input
+// number when the label names exactly one input.
 func parseSourceAddress(ref string) (SourceSpec, error) {
 	ref = strings.TrimSpace(ref)
 	if strings.HasPrefix(ref, "gpu:") {
@@ -324,16 +326,13 @@ func parseSourceAddress(ref string) (SourceSpec, error) {
 	if strings.Contains(ref, "/") {
 		return SourceSpec{}, fmt.Errorf("cannot resolve %q: absolute paths are gone; use gpu:<uuid> or <hwmon-name>[@<device>]:tempN_input", ref)
 	}
-	parts := strings.Split(ref, ":")
-	if len(parts) == 2 || (len(parts) == 3 && parts[1] != "") {
-		name, file := parts[0], parts[len(parts)-1]
-		key := name
-		if len(parts) == 3 {
-			key = parts[0] + ":" + parts[1]
-		}
-		if name != "" && file != "" {
-			return SourceSpec{Kind: sourceHwmon, Hwmon: key, File: file}, nil
-		}
+	// Only the last colon separates the hwmon key from the file part: the
+	// key's optional @<device> discriminator can be a PCI address that
+	// itself contains colons (0000:00:18.3).
+	// A key that names no real device is not a parse error: row resolution
+	// warns and disables it like any unknown hwmon.
+	if i := strings.LastIndex(ref, ":"); i > 0 && i < len(ref)-1 {
+		return SourceSpec{Kind: sourceHwmon, Hwmon: ref[:i], File: ref[i+1:]}, nil
 	}
 	return SourceSpec{}, fmt.Errorf("cannot resolve %q: expected gpu:<uuid> or <hwmon-name>[@<device>]:tempN_input", ref)
 }
@@ -374,22 +373,24 @@ func agentInt(op string, args ...string) (int, error) {
 // agent's /sys/class/hwmon scan. Duplicate name resolves to the first directory,
 // and is warned about only when the config references that name. Each named
 // device whose sysfs dir has a device symlink also gets a "name@device" key,
-// identifying same-name instances by bus address.
-func resolveHwmonDirs(used map[string]bool) (map[string]string, error) {
+// identifying same-name instances by bus address. It also returns each device's
+// temp labels (tempN number → tempN_label content) under the same keys.
+func resolveHwmonDirs(used map[string]bool) (map[string]string, map[string]map[int]string, error) {
 	payload, err := agent.do("scan-hwmon")
 	if err != nil {
 		// A missing or unreadable class path is not fatal: the scan simply found no devices
 		dedupedLog.logf("WARN: agent hwmon scan failed: %v", err)
-		return make(map[string]string), nil
+		return make(map[string]string), make(map[string]map[int]string), nil
 	}
 	dirs := make(map[string]string)
+	labels := make(map[string]map[int]string)
 	for _, devText := range strings.Split(payload, ";") {
 		if devText == "" {
 			continue
 		}
 		// Tab-separated fields: the device field can be a PCI ID with colons.
 		fields := strings.Split(devText, "\t")
-		if len(fields) != 6 {
+		if len(fields) < 6 || len(fields) > 7 {
 			dedupedLog.logf("WARN: malformed scan-hwmon entry %q; skipping.", devText)
 			continue
 		}
@@ -400,8 +401,15 @@ func resolveHwmonDirs(used map[string]bool) (map[string]string, error) {
 		// The map value is the device's directory base name (hwmonN): the
 		// agent turns it plus a channel number into the sysfs path.
 		dir := fields[0]
+		var devLabels map[int]string
+		if len(fields) == 7 {
+			devLabels = parseTempLabels(fields[6])
+		}
 		if dev != "" && dev != "." {
 			dirs[name+"@"+dev] = dir
+			if len(devLabels) > 0 {
+				labels[name+"@"+dev] = devLabels
+			}
 		}
 		if _, dup := dirs[name]; dup {
 			if used[name] {
@@ -410,8 +418,11 @@ func resolveHwmonDirs(used map[string]bool) (map[string]string, error) {
 			continue
 		}
 		dirs[name] = dir
+		if len(devLabels) > 0 {
+			labels[name] = devLabels
+		}
 	}
-	return dirs, nil
+	return dirs, labels, nil
 }
 
 // hwmonNamesInConfig returns the set of hwmon keys the config references (fan
@@ -1319,7 +1330,7 @@ func resetFansToAuto(config Config, s *daemonState) {
 	log.Println("INFO: Resetting managed fans to automatic control...")
 	for i := range config.Fans {
 		if f := &config.Fans[i]; !f.disabled {
-			f.releaseToDriver()
+			f.releaseToDriver(nil)
 		}
 	}
 	log.Println("INFO: Fan reset complete.")
@@ -1374,6 +1385,16 @@ type daemonState struct {
 	// A -1 entry means "unknown": step-mode range inference then maps the
 	// temperature straight to its range on the first cycle.
 	prevFanSpeeds [][]int
+	// prevCommanded[fan row][channel] is the last value actually written to the
+	// hardware, command space (fan-offsets applied); -1 means "unknown". The
+	// write gate compares against this, not prevFanSpeeds: an offset-only
+	// config change leaves the config-space speed untouched, and the gate must
+	// still fire so the shifted value reaches the hardware.
+	prevCommanded [][]int
+	// fanRPMs[fan row][channel] is the last cycle's actual tach reading, -1
+	// when the chip does not expose one (NVML rows: nvmlDeviceGetFanSpeedRPM;
+	// hwmon rows: the sysfs fan%d_input).
+	fanRPMs [][]int
 	// criticalActive[fan row] records whether the previous cycle was already in
 	// emergency mode, so the threshold-crossing CRITICAL message is logged on
 	// entry only and again whenever the condition recovers and re-crosses.
@@ -1385,8 +1406,9 @@ type daemonState struct {
 	// POST /api/fans/manual (-1 = no override). The monitoring loop skips
 	// overridden channels in its curve path; the override route writes the
 	// hardware itself. Overrides do not survive a config hot reload (a new
-	// daemonState is built), and critical-temp/floor policy still wins over
-	// them: an emergency is never bypassed by a stale override.
+	// daemonState is built). An override outranks critical-temp and floor
+	// policy: whatever speed the GUI commands is what the hardware runs,
+	// until released.
 	manual       [][]int
 	sourceAddrs  []string             // parallel to config.sourceList; row 0 is "" (see snapshot.SourceAddrs)
 	sources      []sourceRuntime      // parallel to config.sourceList
@@ -1414,6 +1436,8 @@ func newDaemonState(config Config, managedByIndex []int, fanCounts []int) *daemo
 		managedByIndex: managedByIndex,
 		fanCounts:      fanCounts,
 		prevFanSpeeds:  make([][]int, rows),
+		prevCommanded:  make([][]int, rows),
+		fanRPMs:        make([][]int, rows),
 		criticalActive: make([]bool, rows),
 		floorAuto:      make([]bool, rows),
 		manual:         make([][]int, rows),
@@ -1433,9 +1457,13 @@ func newDaemonState(config Config, managedByIndex []int, fanCounts []int) *daemo
 	for i := range s.prevFanSpeeds {
 		s.prevFanSpeeds[i] = make([]int, chans[i])
 		s.manual[i] = make([]int, chans[i])
+		s.fanRPMs[i] = make([]int, chans[i])
+		s.prevCommanded[i] = make([]int, chans[i])
 		for c := range s.prevFanSpeeds[i] {
 			s.prevFanSpeeds[i][c] = -1
+			s.prevCommanded[i][c] = -1
 			s.manual[i][c] = -1
+			s.fanRPMs[i][c] = -1
 		}
 	}
 	return s
@@ -1472,7 +1500,7 @@ func cardActionForUUID(config Config, uuid string) *CardAction {
 // unresolvable source disables that input alone; the item is disabled when its
 // identity does not resolve or no input is left. Disabled channels are never
 // written, so they stay in whatever state BIOS/EC left them.
-func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string]string, fanCounts []int) {
+func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string]string, hwmonLabels map[string]map[int]string, fanCounts []int) {
 	for i := range config.Fans {
 		f := &config.Fans[i]
 		f.hwIdx = -1
@@ -1528,7 +1556,7 @@ func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string
 		}
 
 		for j := range f.Inputs {
-			resolveFanInput(config, f, hwmonDirs, uuidIdx, i, j)
+			resolveFanInput(config, f, hwmonDirs, hwmonLabels, uuidIdx, i, j)
 		}
 		alive := false
 		for j := range f.Inputs {
@@ -1551,7 +1579,7 @@ func resolveFanRows(config *Config, uuidIdx map[string]int, hwmonDirs map[string
 // sources need a matching NVML device, hwmon/path sources need their temp file
 // to read now. An input whose source cannot be resolved is disabled: it
 // contributes nothing instead of warning every cycle.
-func resolveFanInput(config *Config, f *FanConfig, hwmonDirs map[string]string, uuidIdx map[string]int, i, j int) {
+func resolveFanInput(config *Config, f *FanConfig, hwmonDirs map[string]string, hwmonLabels map[string]map[int]string, uuidIdx map[string]int, i, j int) {
 	in := &f.Inputs[j]
 	in.disabled = false
 	switch in.resolved.Kind {
@@ -1571,10 +1599,14 @@ func resolveFanInput(config *Config, f *FanConfig, hwmonDirs map[string]string, 
 			return
 		}
 		// The agent's hwmon ops take a temp input number, never a file name:
-		// a source file that is not tempN_input can never resolve.
+		// a source file that is neither tempN_input nor a unique temp label
+		// can never resolve.
 		n, ok := tempInputN(in.resolved.File)
 		if !ok {
-			dedupedLog.logf("WARN: %s: input source %q is not a tempN_input name; disabling that input.", f.label(i), in.resolved.describe())
+			n, ok = tempLabelN(hwmonLabels[in.resolved.Hwmon], in.resolved.File)
+		}
+		if !ok {
+			dedupedLog.logf("WARN: %s: input source %q is not a tempN_input name or a unique temp label; disabling that input.", f.label(i), in.resolved.describe())
 			in.disabled = true
 			return
 		}
@@ -1593,7 +1625,7 @@ func resolveFanInput(config *Config, f *FanConfig, hwmonDirs map[string]string, 
 // row whose UUID matches no device keeps a nil handle (its fans were disabled
 // by resolveFanRows); a counter that cannot be built now stays nil, which the
 // min-hold-w gate reads as "power unknown" (holds never release on power).
-func wireSourceRuntimes(config Config, s *daemonState, uuidIdx map[string]int, hwmonDirs map[string]string) {
+func wireSourceRuntimes(config Config, s *daemonState, uuidIdx map[string]int, hwmonDirs map[string]string, hwmonLabels map[string]map[int]string) {
 	for row := 1; row < len(config.sourceList); row++ {
 		spec := config.sourceList[row]
 		var rt sourceRuntime
@@ -1611,7 +1643,11 @@ func wireSourceRuntimes(config Config, s *daemonState, uuidIdx map[string]int, h
 			}
 		case sourceHwmon:
 			if dir, has := hwmonDirs[spec.Hwmon]; has {
-				if n, isTemp := tempInputN(spec.File); isTemp {
+				n, isTemp := tempInputN(spec.File)
+				if !isTemp {
+					n, isTemp = tempLabelN(hwmonLabels[spec.Hwmon], spec.File)
+				}
+				if isTemp {
 					rt.hwmonDir = dir
 					rt.tempN = n
 				}
@@ -1866,9 +1902,7 @@ func sampleAllSources(config Config, s *daemonState) (temps []int, sampled []boo
 			continue
 		}
 		ceiling := rt.ceiling
-		wg.Add(1)
-		go func(row int, read func() (int, error)) {
-			defer wg.Done()
+		wg.Go(func() {
 			kept, err := sampleReadings(read, config.SensorSamples, config.TimeToUpdate, ceiling)
 			if err != nil {
 				dedupedLog.logf("WARN: source %q: %v; skipping the fans that follow it this cycle.", spec.describe(), err)
@@ -1880,7 +1914,7 @@ func sampleAllSources(config Config, s *daemonState) (temps []int, sampled []boo
 			}
 			temps[row] = combineSmoothing(kept, spec.Smoothing)
 			sampled[row] = true
-		}(row, read)
+		})
 	}
 	wg.Wait()
 	return temps, sampled
@@ -1939,8 +1973,9 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 			continue // nothing sampled this cycle: the fans keep their last state
 		}
 
-		// Precedence chain: critical-temp overrides the floor's firmware
-		// control, the floor overrides any configured ranges.
+		// Precedence chain: a GUI manual override outranks everything; below
+		// it, critical-temp overrides the floor's firmware control, and the
+		// floor overrides any configured ranges.
 		if criticalIdx >= 0 {
 			in := &f.Inputs[criticalIdx]
 			card := in.cardAction(config)
@@ -1950,6 +1985,9 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 			}
 			s.floorAuto[i] = false // manual control now owns the fans; floor tracking is stale
 			for c := range f.channelCount {
+				if s.manual[i][c] >= 0 {
+					continue // manual mode outranks critical-temp
+				}
 				// Record the speed only on a successful write, so a channel whose
 				// write keeps failing retries every cycle instead of being
 				// remembered as emergency-cooled.
@@ -1958,6 +1996,7 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 						dedupedLog.logf("CRITICAL: %s channel %d set to %d%% (emergency)", f.label(i), c, CriticalFanSpeed)
 					}
 					s.prevFanSpeeds[i][c] = CriticalFanSpeed
+					s.prevCommanded[i][c] = CriticalFanSpeed
 				}
 			}
 			if card.KillProcesses {
@@ -1972,11 +2011,14 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 		if aboveFloor == 0 {
 			// Every sampled input is below its floor: the driver/firmware owns
 			// the fans, the daemon only watches. The release is commanded on
-			// the transition only, not every cycle.
-			if !s.floorAuto[i] {
+			// the transition only, not every cycle. When every channel is under
+			// GUI manual control there is nothing to hand back: stay quiet and
+			// leave floorAuto alone, so recovery cannot claim a resume that
+			// never happened.
+			if !s.floorAuto[i] && !allChannelsManual(s.manual[i]) {
 				s.floorAuto[i] = true
 				dedupedLog.logf("INFO: %s: every source is below floor-temperature (hottest %d°C): leaving fan(s) to driver/firmware control.", f.label(i), hottest)
-				f.releaseToDriver()
+				f.releaseToDriver(s.manual[i])
 			}
 			continue
 		}
@@ -2019,17 +2061,52 @@ func processDevices(config Config, s *daemonState, forceUpdate bool) {
 				commanded = applyFanOffset(newFanSpeed, f.FanOffset[c], f.MinFanSpeed)
 			}
 
-			if forceUpdate || newFanSpeed != s.prevFanSpeeds[i][c] {
+			if forceUpdate || commanded != s.prevCommanded[i][c] {
 				if s.writeChannel(config, i, c, commanded) {
 					log.Printf("INFO: Updated %s channel %d: Temp=%d°C, PrevSpeed=%d%%, NewSpeed=%d%%", f.label(i), c, hottest, s.prevFanSpeeds[i][c], commanded)
 					s.prevFanSpeeds[i][c] = newFanSpeed
+					s.prevCommanded[i][c] = commanded
 				}
 			}
 		}
 	}
 
+	// Tach read-back: each non-disabled row's actual fan RPMs, read from the
+	// hardware every cycle regardless of what the curve commanded (NVML's
+	// nvmlDeviceGetFanSpeedRPM for gpu items, the sysfs fan%d_input for
+	// hwmon items).
+	for i := range config.Fans {
+		f := &config.Fans[i]
+		if f.disabled {
+			continue
+		}
+		for c := range s.fanRPMs[i] {
+			s.fanRPMs[i][c] = fanRPM(f, c)
+		}
+	}
+
 	// Publish this cycle's row state for the GUI's /api/state reader.
 	s.recordSnapshot(temps, sampled)
+}
+
+// fanRPM reads one channel's actual tach speed, or -1 when the chip does not
+// expose one: NVML's FanSpeedRPM for gpu items (needs a driver that answers
+// nvmlDeviceGetFanSpeedRPM), the sysfs fan%d_input for hwmon items. The
+// hwmon pairing follows the pwm channel number, the same shortcut test mode
+// uses: sysfs does not state the pwmN↔fanN mapping.
+func fanRPM(f *FanConfig, c int) int {
+	if f.Hwmon != nil && f.hwmonDir != "" {
+		if v, err := agentInt("hwmon-fan", f.hwmonDir, strconv.Itoa(f.pwmFileN(c))); err == nil {
+			return v
+		}
+		return -1
+	}
+	if f.hwIdx >= 0 {
+		if v, err := agentInt("gpu-fan-rpm", strconv.Itoa(f.hwIdx), strconv.Itoa(f.nvmlChan(c))); err == nil {
+			return v
+		}
+	}
+	return -1
 }
 
 // label identifies this fan item in log lines: the optional config name:
@@ -2101,18 +2178,32 @@ func (f *FanConfig) writeSysfsChannel(channel, speedPct int) error {
 	return err
 }
 
+// allChannelsManual reports whether every channel is under GUI manual control.
+func allChannelsManual(manual []int) bool {
+	for _, m := range manual {
+		if m < 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // releaseToDriver leaves every channel of this fan item to driver/firmware
 // control: NVML channels get the temperature-continuous policy, sysfs channels
-// get their startup enable value back.
-func (f *FanConfig) releaseToDriver() {
+// get their startup enable value back. Channels under GUI manual control
+// (manual[c] >= 0) keep their override; pass nil to release every channel.
+func (f *FanConfig) releaseToDriver(manual []int) {
 	if f.Hwmon != nil {
-		f.restoreSysfsEnable()
+		f.restoreSysfsEnable(manual)
 		return
 	}
 	if f.hwIdx < 0 {
 		return
 	}
 	for c := range f.channelCount {
+		if len(manual) > c && manual[c] >= 0 {
+			continue // manual mode outranks the release
+		}
 		if _, err := agent.do("release-gpu-fan", strconv.Itoa(f.hwIdx), strconv.Itoa(f.nvmlChan(c))); err != nil {
 			dedupedLog.logf("ERROR: Unable to set auto fan control policy for GPU %d Fan %d: %v", f.hwIdx, f.nvmlChan(c), err)
 		}
@@ -2123,8 +2214,13 @@ func (f *FanConfig) releaseToDriver() {
 // had at startup, undoing the manual-mode flip writeSysfsChannel made. Chips
 // with no enable file (memo -1) latch the last commanded speed in hardware;
 // there is nothing to restore and no sysfs knob that could take it back.
-func (f *FanConfig) restoreSysfsEnable() {
+// Channels under GUI manual control (manual[c] >= 0) are left alone; pass nil
+// to restore every channel.
+func (f *FanConfig) restoreSysfsEnable(manual []int) {
 	for c := range f.pwmEnableMemo {
+		if len(manual) > c && manual[c] >= 0 {
+			continue // manual mode outranks the release
+		}
 		if err := f.releaseSysfsChannel(c); err != nil {
 			dedupedLog.logf("ERROR: unable to restore pwm%d_enable: %v", f.pwmFileN(c), err)
 		}
@@ -2223,8 +2319,9 @@ func bringUp(data []byte, prev *fleet) (*fleet, error) {
 		}
 	}
 	var hwmonDirs map[string]string
+	var hwmonLabels map[string]map[int]string
 	if needHwmon {
-		hwmonDirs, err = resolveHwmonDirs(hwmonNamesInConfig(config))
+		hwmonDirs, hwmonLabels, err = resolveHwmonDirs(hwmonNamesInConfig(config))
 		if err != nil {
 			return nil, err
 		}
@@ -2233,7 +2330,7 @@ func bringUp(data []byte, prev *fleet) (*fleet, error) {
 	// Resolve each fans: entry's runtime identity; unresolvable entries are
 	// disabled with a warning, never fatal on their own.
 	uuidIdx := uuidIndexMap(hardwareUUIDs)
-	resolveFanRows(&config, uuidIdx, hwmonDirs, fanCounts)
+	resolveFanRows(&config, uuidIdx, hwmonDirs, hwmonLabels, fanCounts)
 	carryOverPwmEnableMemo(prev, &config)
 
 	state := newDaemonState(config, managedByIndex, fanCounts)
@@ -2246,7 +2343,7 @@ func bringUp(data []byte, prev *fleet) (*fleet, error) {
 	// Reconcile first: it fills in ShutdownTemp, which wireSourceRuntimes
 	// copies as the gpu sources' plausibility ceiling.
 	reconcileCriticalTemp(&config, state)
-	wireSourceRuntimes(config, state, uuidIdx, hwmonDirs)
+	wireSourceRuntimes(config, state, uuidIdx, hwmonDirs, hwmonLabels)
 
 	// Seed previous speeds from the hardware so step-mode range inference and
 	// the hold gates start from reality, not from -1.
@@ -2343,6 +2440,7 @@ func seedGpuPrevSpeeds(config *Config, s *daemonState, nvmlPrev [][]int) {
 		for c := range s.prevFanSpeeds[i] {
 			if nvmlIdx := f.nvmlChan(c); nvmlIdx >= 0 && nvmlIdx < len(nvmlPrev[f.hwIdx]) {
 				s.prevFanSpeeds[i][c] = nvmlPrev[f.hwIdx][nvmlIdx]
+				s.prevCommanded[i][c] = nvmlPrev[f.hwIdx][nvmlIdx]
 			}
 		}
 	}
@@ -2361,6 +2459,7 @@ func seedHwmonPrevSpeeds(config *Config, s *daemonState) {
 		for c := range s.prevFanSpeeds[i] {
 			if v, err := agentInt("hwmon-pwm", f.hwmonDir, strconv.Itoa(f.pwmFileN(c))); err == nil {
 				s.prevFanSpeeds[i][c] = (v*100 + 127) / 255
+				s.prevCommanded[i][c] = s.prevFanSpeeds[i][c]
 			}
 		}
 	}
@@ -2512,7 +2611,7 @@ func readHwmonDirs(config Config) map[string]string {
 	if _, err := os.Stat("/sys/class/hwmon"); err != nil {
 		return nil
 	}
-	dirs, err := resolveHwmonDirs(hwmonNamesInConfig(config))
+	dirs, _, err := resolveHwmonDirs(hwmonNamesInConfig(config))
 	if err != nil {
 		return nil
 	}
@@ -2522,13 +2621,17 @@ func readHwmonDirs(config Config) map[string]string {
 // pwmFanDevice is one hwmon device exposing pwmN control channels and/or
 // tempN_input files: what --write-config and --list-hwmon scan for.
 type pwmFanDevice struct {
-	Dir      string `json:"dir"`       // the device's directory base name under the class path (e.g. hwmon11)
-	Name     string `json:"name"`      // hwmon device name (from the device's name file); "" when nameless
-	Device   string `json:"device"`    // bus-address discriminator; "" when absent
-	Channels []int  `json:"channels"`  // sorted 1-based pwmN file numbers (channel N drives pwmN, matching sysfs)
-	Temps    []int  `json:"temps"`     // sorted tempN numbers of the device's tempN_input files
-	Fans     []int  `json:"fans"`      // sorted fanN numbers of the device's fanN_input tachometer files
-	TempFile string `json:"temp-file"` // lowest-numbered tempN_input file name, "" if none
+	Dir      string `json:"dir"`      // the device's directory base name under the class path (e.g. hwmon11)
+	Name     string `json:"name"`     // hwmon device name (from the device's name file); "" when nameless
+	Device   string `json:"device"`   // bus-address discriminator; "" when absent
+	Channels []int  `json:"channels"` // sorted 1-based pwmN file numbers (channel N drives pwmN, matching sysfs)
+	Temps    []int  `json:"temps"`    // sorted tempN numbers of the device's tempN_input files
+	// TempLabels maps a tempN number to the driver's tempN_label content, when
+	// the driver publishes one; /api/sensors consumers show it instead of the
+	// tempN_input filename in source pickers.
+	TempLabels map[int]string `json:"temp-labels,omitempty"`
+	Fans       []int          `json:"fans"`      // sorted fanN numbers of the device's fanN_input tachometer files
+	TempFile   string         `json:"temp-file"` // lowest-numbered tempN_input file name, "" if none
 }
 
 // scanHwmonDevices lists every hwmonN directory under /sys/class/hwmon that
@@ -2549,13 +2652,16 @@ func scanHwmonDevices() []pwmFanDevice {
 		// contain colons, which is why the agent does not use ':' as a field
 		// separator here.
 		fields := strings.Split(devText, "\t")
-		if len(fields) != 6 {
+		if len(fields) < 6 || len(fields) > 7 {
 			continue
 		}
 		dev := pwmFanDevice{Dir: fields[0], Name: fields[1], Device: fields[2]}
 		dev.Channels = parseIntList(fields[3])
 		dev.Temps = parseIntList(fields[4])
 		dev.Fans = parseIntList(fields[5])
+		if len(fields) == 7 {
+			dev.TempLabels = parseTempLabels(fields[6])
+		}
 		if len(dev.Channels) == 0 && len(dev.Temps) == 0 && len(dev.Fans) == 0 {
 			continue
 		}
@@ -2583,6 +2689,48 @@ func parseIntList(s string) []int {
 		out[i] = n
 	}
 	return out
+}
+
+// parseTempLabels parses the agent's "N=label,N=label" temp-label field into
+// an N→label map. Malformed parts are skipped: a label containing a comma
+// degrades to the tempN_input filename fallback, never to a wrong resolution.
+func parseTempLabels(field string) map[int]string {
+	if field == "" {
+		return nil
+	}
+	out := make(map[int]string)
+	for _, part := range strings.Split(field, ",") {
+		nText, label, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		if n, err := strconv.Atoi(nText); err == nil {
+			out[n] = label
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// tempLabelN resolves a driver-published temp label to its input number:
+// only a label shared by exactly one input resolves; a label several inputs
+// share is ambiguous and stays unresolved.
+func tempLabelN(labels map[int]string, label string) (int, bool) {
+	if label == "" {
+		return 0, false
+	}
+	found, hits := 0, 0
+	for n, l := range labels {
+		if l == label {
+			found, hits = n, hits+1
+		}
+	}
+	if hits != 1 {
+		return 0, false
+	}
+	return found, true
 }
 
 // findHwmonPWMDevices returns the addressable-by-name subset of
@@ -3034,14 +3182,21 @@ func printGPUSummary(idx int) {
 		fmt.Println("  fans:        0 controllable")
 	default:
 		speeds := make([]string, fanCount)
+		rpms := make([]string, fanCount)
 		for f := range fanCount {
 			if v, err := agent.do("gpu-fan-speed", strconv.Itoa(idx), strconv.Itoa(f)); err == nil {
 				speeds[f] = v + "%"
 			} else {
 				speeds[f] = "?"
 			}
+			if v, err := agent.do("gpu-fan-rpm", strconv.Itoa(idx), strconv.Itoa(f)); err == nil {
+				rpms[f] = v + " RPM"
+			} else {
+				rpms[f] = "?"
+			}
 		}
 		fmt.Printf("  fans:        %d controllable (current: %s)\n", fanCount, strings.Join(speeds, ", "))
+		fmt.Printf("  fan rpm:     %s\n", strings.Join(rpms, ", "))
 	}
 
 	if v, err := agent.do("gpu-temp", strconv.Itoa(idx)); err == nil {

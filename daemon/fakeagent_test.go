@@ -217,6 +217,8 @@ func fakeDispatch(line string) (string, error) {
 		})
 	case "gpu-fan-speed":
 		return fakeGPUFanSpeed(args)
+	case "gpu-fan-rpm":
+		return fakeGPUFanRPM(args)
 	case "set-gpu-fan":
 		return fakeSetGPUFan(args)
 	case "release-gpu-fan":
@@ -315,6 +317,31 @@ func fakeGPUFanSpeed(args []string) (string, error) {
 			return nil, fmt.Errorf("unable to read fan %d speed: %w", idx, err)
 		}
 		return speed, nil
+	})
+}
+
+// fakeGPUFanRPM mirrors the agent's gpu-fan-rpm op, including its exact
+// "not-supported" sentinel when the loaded library lacks the call.
+func fakeGPUFanRPM(args []string) (string, error) {
+	if len(args) != 2 {
+		return "", errors.New("expected 2 args: <gpu> <fan>")
+	}
+	idx, ferr := strconv.Atoi(args[1])
+	if ferr != nil {
+		return "", fmt.Errorf("bad fan index %q", args[1])
+	}
+	if err := fakeEnsureNVML(); err != nil {
+		return "", err
+	}
+	if !nvml.HasDeviceGetFanSpeedRPM() {
+		return "", errors.New("not-supported")
+	}
+	return fakeWithGPU(args[:1], func(d nvml.Device) (any, error) {
+		info := nvml.FanSpeedInfo{Version: nvml.FanSpeedInfoV1Version, Fan: uint32(idx)}
+		if err := d.FanSpeedRPM(&info); err != nil {
+			return nil, fmt.Errorf("unable to read fan %d RPM: %w", idx, err)
+		}
+		return info.Speed, nil
 	})
 }
 
@@ -521,7 +548,7 @@ func fakePowercapRead(args []string) (string, error) {
 	return strings.TrimSpace(string(data)), nil
 }
 
-// fakeScanHwmon mirrors the agent's opScanHwmon: one "dir\tname\tdevice\tchans,temps:fans"
+// fakeScanHwmon mirrors the agent's opScanHwmon: one "dir\tname\tdevice\tchans,temps:fans\ntempLabels"
 // tuple per device, devices joined by ";", in directory order, tab-separated.
 // Like the agent it ignores any argument and resolves against the fakeHwmonClass
 // root var, so tests redirect it with useFakeHwmonRoot like every other op.
@@ -544,24 +571,26 @@ func fakeScanHwmon(_ []string) (string, error) {
 		if target, err := os.Readlink(filepath.Join(dir, "device")); err == nil {
 			device = filepath.Base(target)
 		}
-		chans, temps, fans := fakeScanHWMonFiles(dir)
+		chans, temps, fans, tempLabels := fakeScanHWMonFiles(dir)
 		if name == "" && len(chans) == 0 && len(temps) == 0 && len(fans) == 0 {
 			continue
 		}
 		parts = append(parts, strings.Join([]string{
 			entry.Name(), name, device,
 			fakeJoinInts(chans), fakeJoinInts(temps), fakeJoinInts(fans),
+			fakeJoinTempLabels(temps, tempLabels),
 		}, "\t"))
 	}
 	return strings.Join(parts, ";"), nil
 }
 
 // fakeScanHWMonFiles mirrors the agent's scanHWMonFiles: pwmN, tempN_input
-// and fanN_input numbers of one hwmon directory, sorted.
-func fakeScanHWMonFiles(dir string) (chans, temps, fans []int) {
+// and fanN_input numbers of one hwmon directory, sorted, plus the contents of
+// each tempN_label file it has (keyed by temp input number).
+func fakeScanHWMonFiles(dir string) (chans, temps, fans []int, tempLabels map[int]string) {
 	files, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	for _, f := range files {
 		fname := f.Name()
@@ -572,9 +601,19 @@ func fakeScanHWMonFiles(dir string) (chans, temps, fans []int) {
 			}
 		}
 		if rest, ok := strings.CutPrefix(fname, "temp"); ok {
-			if base, suffix, ok := strings.Cut(rest, "_"); ok && suffix == "input" {
+			if base, suffix, ok := strings.Cut(rest, "_"); ok {
 				if n, err := strconv.Atoi(base); err == nil {
-					temps = append(temps, n)
+					switch suffix {
+					case "input":
+						temps = append(temps, n)
+					case "label":
+						if data, err := os.ReadFile(filepath.Join(dir, fname)); err == nil {
+							if tempLabels == nil {
+								tempLabels = make(map[int]string)
+							}
+							tempLabels[n] = fakeSanitizeLabel(strings.TrimSpace(string(data)))
+						}
+					}
 				}
 			}
 		}
@@ -589,7 +628,7 @@ func fakeScanHWMonFiles(dir string) (chans, temps, fans []int) {
 	slices.Sort(chans)
 	slices.Sort(temps)
 	slices.Sort(fans)
-	return chans, temps, fans
+	return chans, temps, fans, tempLabels
 }
 
 func fakeJoinInts(values []int) string {
@@ -598,4 +637,20 @@ func fakeJoinInts(values []int) string {
 		texts[i] = strconv.Itoa(v)
 	}
 	return strings.Join(texts, ",")
+}
+
+// fakeSanitizeLabel and fakeJoinTempLabels mirror the agent's same-named
+// helpers so the fake scan payload is byte-identical to the real one.
+func fakeSanitizeLabel(label string) string {
+	return strings.NewReplacer("\t", " ", "\n", " ", "\r", " ").Replace(label)
+}
+
+func fakeJoinTempLabels(temps []int, labels map[int]string) string {
+	pairs := make([]string, 0, len(labels))
+	for _, n := range temps {
+		if label, ok := labels[n]; ok {
+			pairs = append(pairs, strconv.Itoa(n)+"="+label)
+		}
+	}
+	return strings.Join(pairs, ",")
 }

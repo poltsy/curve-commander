@@ -34,6 +34,7 @@ func TestAPIState(t *testing.T) {
 		"pwm1":        "0\n",
 		"pwm1_enable": "0\n",
 		"temp1_input": "45000\n",
+		"fan1_input":  "1234\n",
 	} {
 		if err := os.WriteFile(filepath.Join(devDir, name), []byte(content), 0o644); err != nil {
 			t.Fatal(err)
@@ -80,6 +81,7 @@ fans:
 			Temps         []int   `json:"temps"`
 			Sampled       []bool  `json:"sampled"`
 			PrevFanSpeeds [][]int `json:"prev-fan-speeds"`
+			FanRPMs       [][]int `json:"fan-rpms"`
 		} `json:"state"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
@@ -138,6 +140,9 @@ fans:
 	if len(payload.State.PrevFanSpeeds) != 1 || len(payload.State.PrevFanSpeeds[0]) != 1 || payload.State.PrevFanSpeeds[0][0] != 50 {
 		t.Errorf("state.prev-fan-speeds = %v, want [[50]]", payload.State.PrevFanSpeeds)
 	}
+	if len(payload.State.FanRPMs) != 1 || len(payload.State.FanRPMs[0]) != 1 || payload.State.FanRPMs[0][0] != 1234 {
+		t.Errorf("state.fan-rpms = %v, want [[1234]]", payload.State.FanRPMs)
+	}
 }
 
 func TestAPISensors(t *testing.T) {
@@ -152,6 +157,7 @@ func TestAPISensors(t *testing.T) {
 		"pwm2":        "0\n",
 		"temp1_input": "45000\n",
 		"temp2_input": "40000\n",
+		"temp1_label": "Tctl\n",
 		"fan1_input":  "5000\n",
 	} {
 		if err := os.WriteFile(filepath.Join(devDir, name), []byte(content), 0o644); err != nil {
@@ -202,6 +208,14 @@ func TestAPISensors(t *testing.T) {
 	}
 	if dev.TempFile != "temp1_input" {
 		t.Errorf("hwmon[0].temp-file = %q", dev.TempFile)
+	}
+	// The wire shape the frontend's source datalist consumes: temp-labels is
+	// an object keyed by temp input number (JSON keys are strings).
+	if dev.TempLabels[1] != "Tctl" {
+		t.Errorf("hwmon[0].temp-labels = %v, want {1: Tctl}", dev.TempLabels)
+	}
+	if _, ok := dev.TempLabels[2]; ok {
+		t.Errorf("hwmon[0].temp-labels = %v: temp2 has no label file", dev.TempLabels)
 	}
 
 	if !slices.Equal(payload.Powercap, []string{"intel-rapl:0"}) {
@@ -491,6 +505,9 @@ fans:
 	if got := stateFanSpeed(t, srv.URL); got != 80 {
 		t.Errorf("state prev-fan-speeds[0][0] = %d, want 80", got)
 	}
+	if got := stateSpeedField(t, srv.URL, "prev-commanded"); got != 80 {
+		t.Errorf("state prev-commanded[0][0] = %d, want 80", got)
+	}
 
 	// The monitoring loop leaves the overridden channel alone: the curve still
 	// demands 50%, but pwm1 keeps the override.
@@ -559,6 +576,11 @@ func readFakeFileInt(t *testing.T, path string) int {
 
 // stateFanSpeed reads state.prev-fan-speeds[0][0] through /api/state.
 func stateFanSpeed(t *testing.T, baseURL string) int {
+	return stateSpeedField(t, baseURL, "prev-fan-speeds")
+}
+
+// stateSpeedField reads state.<field>[0][0] through /api/state.
+func stateSpeedField(t *testing.T, baseURL, field string) int {
 	t.Helper()
 	resp, err := http.Get(baseURL + "/api/state")
 	if err != nil {
@@ -568,15 +590,20 @@ func stateFanSpeed(t *testing.T, baseURL string) int {
 	var payload struct {
 		State struct {
 			PrevFanSpeeds [][]int `json:"prev-fan-speeds"`
+			PrevCommanded [][]int `json:"prev-commanded"`
 		} `json:"state"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		t.Fatalf("decoding /api/state: %v", err)
 	}
-	if len(payload.State.PrevFanSpeeds) != 1 || len(payload.State.PrevFanSpeeds[0]) != 1 {
-		t.Fatalf("state.prev-fan-speeds = %v, want one row of one channel", payload.State.PrevFanSpeeds)
+	rows := payload.State.PrevFanSpeeds
+	if field == "prev-commanded" {
+		rows = payload.State.PrevCommanded
 	}
-	return payload.State.PrevFanSpeeds[0][0]
+	if len(rows) != 1 || len(rows[0]) != 1 {
+		t.Fatalf("state.%s = %v, want one row of one channel", field, rows)
+	}
+	return rows[0][0]
 }
 
 func TestAPIPortFlag(t *testing.T) {
