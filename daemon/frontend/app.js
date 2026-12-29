@@ -1,5 +1,3 @@
-'use strict';
-
 /* ---------------- tiny DOM helper ---------------- */
 
 function h(tag, attrs, ...kids) {
@@ -250,8 +248,83 @@ function renderAll() {
   renderSources();
   renderGpus();
   renderFans();
+  tagCards($('curves'), model.curves);
+  tagCards($('sources'), model.sources);
+  tagCards($('gpus'), model.gpus);
+  tagCards($('fans'), model.fans);
   updateLive();
 }
+
+/* ----- reorder cards by dragging them within their grid ----- */
+
+// grab a card by its body and drop it onto another card,
+// the new order is what the YAML writes on the next apply
+const DROP_IGNORE = 'input, select, button, textarea, [contenteditable], svg, table';
+let draggedCard = null;
+let dropMark = null; // the card currently showing the .drop-here landing line
+
+function clearDropMark() {
+  dropMark?.classList.remove('drop-here');
+  dropMark = null;
+}
+
+// Cards render in model-array order, so the first N .card children of a box
+// are its array items
+function tagCards(box, arr) {
+  const cards = box.querySelectorAll(':scope > .card');
+  for (let i = 0; i < arr.length && i < cards.length; i++) {
+    cards[i].draggable = true;
+    cards[i].__arr = arr;
+    cards[i].__item = arr[i];
+  }
+}
+
+function initReorder(boxId) {
+  const box = $(boxId);
+  box.addEventListener('dragstart', (e) => {
+    draggedCard = e.target.__arr && !e.target.closest(DROP_IGNORE) ? e.target : null;
+    if (!draggedCard) return;
+    // Blank the vacated slot
+    const src = draggedCard;
+    setTimeout(() => { if (draggedCard === src) src.classList.add('drag-src'); }, 0);
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', ''); // Firefox won't start a drag without data
+  });
+  box.addEventListener('dragover', (e) => {
+    if (!draggedCard || draggedCard.parentNode !== box) return;
+    e.preventDefault();
+    const card = e.target.closest('.card');
+    if (card === dropMark || card === draggedCard) return;
+    clearDropMark();
+    dropMark = card || null;
+    card?.classList.add('drop-here');
+  });
+  // Leaving the grid entirely clears the line
+  box.addEventListener('dragleave', (e) => {
+    if (!box.contains(e.relatedTarget)) clearDropMark();
+  });
+  box.addEventListener('drop', (e) => {
+    if (!draggedCard || draggedCard.parentNode !== box) return;
+    e.preventDefault();
+    const arr = draggedCard.__arr;
+    const target = e.target.closest('.card');
+    const from = arr.indexOf(draggedCard.__item);
+    // drop onto a card of the same grid to take its slot, onto the box itself
+    // or the trailing "+ add" card moves to the end
+    const to = target?.__arr === arr ? arr.indexOf(target.__item) : arr.length;
+    if (from >= 0 && to >= 0) arr.splice(to, 0, arr.splice(from, 1)[0]);
+    draggedCard = null;
+    clearDropMark();
+    renderAll();
+  });
+  box.addEventListener('dragend', () => {
+    draggedCard?.classList.remove('drag-src'); // Escape-cancel: no renderAll to wipe it
+    draggedCard = null;
+    clearDropMark();
+  });
+}
+
+for (const id of ['curves', 'sources', 'gpus', 'fans']) initReorder(id);
 
 function renderHeader() {
   $('update-ms').value = model.updateMs;
@@ -361,44 +434,90 @@ function curveCard(curve) {
   };
   rebuildPoints();
 
+  // left-click anywhere in the plot inserts a breakpoint at the clicked °C,
+  // snapped to the fan% the curve already has there
+  plot.addEventListener('click', (e) => {
+    if (e.target.classList?.contains('pt')) return;
+    const sc = plotScales(ref);
+    const box = plot.getBoundingClientRect();
+    const temp = Math.max(1, Math.min(125, Math.round(sc.invX((e.clientX - box.left) * (PLOT.w / box.width)))));
+    if (curve.ranges.some((r) => r.max === temp)) return;
+    const fan = Math.round(evalCurve(temp, curve.ranges, curve.curve, curve.gamma));
+    const at = curve.ranges.findIndex((r) => r.max > temp);
+    const point = { max: temp, fan, hyst: 0, up: null, down: null };
+    if (at === -1) curve.ranges.push(point); else curve.ranges.splice(at, 0, point);
+    rebuildPoints(); redraw();
+  });
+
+  // right-click a breakpoint dot to remove that point
+  // the native menu is suppressed everywhere in the plot box
+  plot.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    if (!e.target.classList?.contains('pt')) return;
+    const i = [...ref.dots.querySelectorAll('circle.pt')].indexOf(e.target);
+    if (i < 0) return;
+    ref.curve.ranges.splice(i, 1);
+    renderAll();
+  });
+
   const kindSelect = h('select', {
     onchange: (e) => {
       curve.curve = e.target.value;
-      gammaFld.hidden = e.target.value !== 'gcurve';
+      setGammaVisible(e.target.value === 'gcurve');
       rebuildPoints(); // step mode gets the hysteresis columns, the rest hide them
+      redraw(); // resample the plot: the new mode changes the shape
     },
   }, ...['step', 'ramp', 'scurve', 'gcurve'].map((k) =>
     h('option', { value: k, selected: k === (curve.curve || 'step') }, k)));
 
-  // gamma is a continuous exponent: step=any (the native step=1 with a
-  // fractional min would flag values like 1.5 as invalid); min 0 because the
-  // 0 default means "use the daemon's 2", both ends treat it that way
-  const gammaInput = numInput(curve.gamma, 0, '', (v) => { curve.gamma = v; redraw(); }, 'any');
+  // gamma is a continuous exponent: step=0.1 so the spinner arrows move in 0.1 ticks;
+  // min 0 because of the 0 default which is 2, both ends treat it that way
+  const gammaInput = numInput(curve.gamma, 0, '', (v) => { curve.gamma = v; redraw(); }, '0.1');
   // gamma only means something for gcurve, so hide the whole field otherwise
   const gammaFld = fld('gamma', gammaInput);
-  gammaFld.hidden = curve.curve !== 'gcurve';
+  // invert: gamma → 1/gamma (0 counts as the default 2)
+  const invertBtn = h('button', {
+    class: 'tiny', title: 'invert: gamma → 1/gamma',
+    onclick: () => {
+      curve.gamma = Math.round(1000 / (curve.gamma > 0 ? curve.gamma : 2)) / 1000;
+      gammaInput.value = curve.gamma;
+      redraw();
+    },
+  }, '1/γ');
+  const setGammaVisible = (visible) => { gammaFld.hidden = !visible; invertBtn.hidden = !visible; };
+  setGammaVisible(curve.curve === 'gcurve');
 
-  const nameInput = textInput(curve.name, { class: 'wide', placeholder: 'curve name' }, (v) => {
-    curve.name = v;
-    fill('dl-curve', model.curves.map((c) => c.name));
-  });
+  // the heading is the curve-ref, so a rename must follow into every
+  // fan input's curve-ref
+  const heading = h('h3', {
+    contenteditable: 'plaintext-only', spellcheck: 'false', title: 'click to name this curve',
+    oninput: () => {
+      const old = curve.name, name = heading.textContent;
+      if (name === old) return;
+      curve.name = name;
+      for (const f of model.fans) for (const in_ of f.inputs) if (in_.curveRef === old) in_.curveRef = name;
+      for (const el of document.querySelectorAll('input[list="dl-curve"]')) if (el.value === old) el.value = name;
+      fill('dl-curve', model.curves.map((c) => c.name));
+    },
+    onkeydown: (e) => { if (e.key === 'Enter') { e.preventDefault(); heading.blur(); } },
+  }, curve.name);
 
-  return h('div', { class: 'card' },
-    h('h3', {}, 'Curve'),
+  return h('div', { class: 'card curve-card' },
+    heading,
     h('div', { class: 'row' },
-      fld('name', nameInput),
       // type + gamma wraps as one unit: in gcurve mode gamma never sits
-      // alone on its own row when name + type + gamma don't fit together
-      h('span', { class: 'type-gamma' }, fld('type', kindSelect), gammaFld),
+      // alone on its own row when type + gamma don't fit together
+      h('span', { class: 'type-gamma' }, fld('type', kindSelect), gammaFld, invertBtn),
       trashButton('delete this curve', () => {
         if (referers.length && !confirm(`"${curve.name}" is referenced by ${referers.length} input(s). Delete anyway? (the inputs will fail validation until re-pointed)`)) return;
         model.curves.splice(model.curves.indexOf(curve), 1);
         renderAll();
       }, 'del del-tr')),
-    pointsTable,
+    // fixed-height well: rows added/removed by clicking the plot scroll inside
+    // it instead of shoving the plot up and down
+    h('div', { class: 'points-well' }, pointsTable),
     h('div', { class: 'row' },
-      h('button', { class: 'tiny', onclick: () => { curve.ranges.push({ max: 90, fan: 50, hyst: 0, up: null, down: null }); rebuildPoints(); redraw(); } }, '+ point'),
-      h('span', { class: 'hint' }, referers.length ? `referenced by: ${referers.join(', ')}` : 'not referenced by any input')),
+      h('button', { class: 'tiny', onclick: () => { curve.ranges.push({ max: 90, fan: 50, hyst: 0, up: null, down: null }); rebuildPoints(); redraw(); } }, '+ point')),
     plot,
   );
 }
@@ -425,7 +544,7 @@ function renderSources() {
   const box = $('sources');
   box.replaceChildren(...model.sources.map((src, i) => sourceCard(src, i)));
   box.append(h('div', { class: 'card' },
-    h('p', { class: 'hint' }, 'Named sources are optional, can be a bare addresses for fan inputs.'),
+    h('p', { class: 'hint' }, 'Named sources can select temperature sensor sampling smoothing, and a RAPL domain. Entirely optional.'),
     h('button', { class: 'tiny', onclick: addSource }, '+ Source')));
 }
 
@@ -486,18 +605,55 @@ function sourceCard(src, i) {
 function renderGpus() {
   const box = $('gpus');
   box.replaceChildren(...model.gpus.map((g, i) => h('div', { class: 'card' },
-    h('h3', {}, `gpus[${i}]`),
     h('div', { class: 'row' },
       h('label', {}, 'GPU UUID'), textInput(g.uuid, { class: 'wide', list: 'dl-gpu' }, (v) => { g.uuid = v; })),
     h('div', { class: 'row' },
       h('label', {}, 'critical temp (°C)'), numInput(g.criticalTemp || '', 1, '', (v) => { g.criticalTemp = v; }),
       h('label', {}, 'power limit (W)'), numInput(g.limitPower || '', 0, '', (v) => { g.limitPower = v; }),
-      h('label', {}, h('input', { type: 'checkbox', checked: g.killProcesses, onchange: (e) => { g.killProcesses = e.target.checked; } }), ' terminate GPU processes at critical temperature'),
+      h('label', {}, h('input', { type: 'checkbox', checked: g.killProcesses, onchange: (e) => { g.killProcesses = e.target.checked; } }), ' Terminate all GPU processes at critical temperature.'),
       trashButton('delete this card', () => { model.gpus.splice(i, 1); renderAll(); }, 'del')),
   )));
   box.append(h('div', { class: 'card' },
-    h('p', { class: 'hint' }, 'GPU settings only (critical-temp, kill-processes, limit-power), fan speeds go on the fan cards.'),
+    h('p', { class: 'hint' }, 'Optional GPU settings.'),
     h('button', { class: 'tiny', onclick: () => { model.gpus.push({ uuid: '', criticalTemp: 0, killProcesses: false, limitPower: 0 }); renderAll(); } }, '+ GPU action')));
+}
+
+/* ----- per-source temperature colors ----- */
+
+// never sent to the daemon, one color per source address, source's temp
+// read-out on the fan card, and its dots on every curve plot share it
+// persisted in localStorage across reloads
+const tempColors = new Map();
+try {
+  for (const [k, v] of Object.entries(JSON.parse(localStorage.getItem('temp-colors') || '{}'))) tempColors.set(k, String(v));
+} catch { /* corrupt store: start empty */ }
+const persistTempColors = () => localStorage.setItem('temp-colors', JSON.stringify(Object.fromEntries(tempColors)));
+
+// One hidden color input serves every read-out: the OS picker opens from the
+// clicked read-out's user gesture, and each 'input' paints live.
+const colorPicker = h('input', { type: 'color', class: 'color-picker', tabindex: '-1', 'aria-hidden': 'true' });
+document.body.append(colorPicker);
+let picking = null; // { addr, el } while the OS picker is open
+colorPicker.addEventListener('input', () => {
+  if (!picking) return;
+  tempColors.set(picking.addr, colorPicker.value);
+  persistTempColors();
+  picking.el.style.color = colorPicker.value;
+  for (const ref of refs.curves) updateCurveDots(ref);
+});
+
+function pickTempColor(addr, el) {
+  picking = { addr, el };
+  colorPicker.value = tempColors.get(addr)
+    || getComputedStyle(document.documentElement).getPropertyValue('--accent').trim() || '#4fa3e3';
+  // The OS panel anchors to the color input itself: park the hidden input
+  // just below the clicked read-out so the picker drops down from it
+  const r = el.getBoundingClientRect();
+  Object.assign(colorPicker.style, {
+    left: `${r.left}px`, top: `${r.bottom}px`,
+    inlineSize: `${Math.max(r.width, 1)}px`, blockSize: `${Math.max(r.height, 1)}px`,
+  });
+  colorPicker.showPicker ? colorPicker.showPicker() : colorPicker.click();
 }
 
 /* ----- fan cards ----- */
@@ -513,7 +669,7 @@ function renderFans() {
   const box = $('fans');
   box.replaceChildren(...model.fans.map(fanCard));
   box.append(h('div', { class: 'card' },
-    h('p', { class: 'hint' }, 'One card per fans: entry; its channels run at the max of its inputs\u2019 demanded speeds.'),
+    h('p', { class: 'hint' }, 'Fan cards select the chip, channels, temperature sources and curves; max of all inputs is set as pwm%.  Drag cards to adjust the order.'),
     h('button', { class: 'tiny', onclick: addFan }, '+ Fan')));
 }
 
@@ -547,7 +703,11 @@ function fanCard(fan, fanIdx) {
     identity.append(h('option', { value: fan.gpu, selected: true }, fan.gpu));
   }
 
-  const tempEls = fan.inputs.map(() => h('span', { class: 'live-temp' }, '-'));
+  // Each temp read-out is the source's color-picker button (see pickTempColor)
+  const tempEls = fan.inputs.map((in_) => h('button', {
+    class: 'live-temp', type: 'button', title: 'pick a color for this source\u2019s readings',
+    onclick: (e) => pickTempColor(addrOf(in_, fan), e.currentTarget),
+  }, '-'));
   const speedEls = [], rpmEls = [];
   const chans = intList(fan.channelsText);
   // A GPU item with no channels names drives all of the card's fans: size the
@@ -619,8 +779,7 @@ function fanCard(fan, fanIdx) {
   const ref = { fan: fanIdx, tempEls, speedEls, rpmEls, critBadge, floorBadge };
   refs.fans.push(ref);
 
-  // The heading doubles as the fan-label editor: contenteditable plaintext-only,
-  // styled to read as plain type (dim :empty hint + focus ring live in CSS).
+  // The heading doubles as the fan label
   const heading = h('h3', {
     contenteditable: 'plaintext-only', spellcheck: 'false', title: 'click to name this fan',
     oninput: () => { fan.name = heading.textContent; },
@@ -681,10 +840,12 @@ function updateLive() {
     const fan = model.fans[ref.fan];
     if (!fan) continue;
     fan.inputs.forEach((in_, ii) => {
-      const row = addrs.indexOf(addrOf(in_, fan));
+      const addr = addrOf(in_, fan);
+      const row = addrs.indexOf(addr);
       const el = ref.tempEls[ii];
       if (!el) return;
       el.textContent = row > 0 && (live.sampled || [])[row] ? `${live.temps[row]}°C` : '-';
+      el.style.color = tempColors.get(addr) || '';
     });
     // Show prev-commanded, the value the daemon actually wrote to the wire:
     // offsets and floors apply only once the config is applied, and a manual
@@ -802,21 +963,28 @@ function updateCurveDots(ref) {
   const pts = [];
   for (const addr of wanted) {
     const row = addrs.indexOf(addr);
-    if (row > 0 && (live.sampled || [])[row]) pts.push(live.temps[row]);
+    if (row > 0 && (live.sampled || [])[row]) pts.push({ t: live.temps[row], color: tempColors.get(addr) });
   }
   ref.dots.querySelectorAll('.op').forEach((el) => el.remove());
   const s = plotScales(ref);
-  for (const t of pts) {
+  for (const { t, color } of pts) {
     const v = evalCurve(t, ref.curve.ranges, ref.curve.curve, ref.curve.gamma);
-    ref.dots.append(svgEl('circle', { class: 'op', r: 4, cx: s.x(Math.min(t, s.xMax)), cy: s.y(v) }));
+    const dot = svgEl('circle', { class: 'op', r: 4, cx: s.x(Math.min(t, s.xMax)), cy: s.y(v) });
+    if (color) dot.style.fill = color; // inline: beats the .op stylesheet fill
+    ref.dots.append(dot);
   }
 }
 
 /* ---------------- apply / boot ---------------- */
 
+let bannerTimer = null;
 function banner(text, cls) {
   $('banner').textContent = text || '';
   $('banner').className = cls || '';
+  // The toast fades itself out after five seconds; a new message (including
+  // the clear at the start of applyConfig) restarts the countdown.
+  clearTimeout(bannerTimer);
+  if (text) bannerTimer = setTimeout(() => banner(''), 5000);
 }
 
 async function applyConfig() {
@@ -876,6 +1044,7 @@ $('add-curve').addEventListener('click', addCurve);
 $('add-source').addEventListener('click', addSource);
 $('add-fan').addEventListener('click', addFan);
 $('apply').addEventListener('click', applyConfig);
+$('apply-float').addEventListener('click', applyConfig); // same action, reachable from the bottom of a long page
 $('update-ms').addEventListener('input', (e) => { model.updateMs = e.target.valueAsNumber || 0; });
 $('sensor-samples').addEventListener('input', (e) => { model.sensorSamples = e.target.valueAsNumber || 0; });
 

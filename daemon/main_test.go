@@ -925,14 +925,12 @@ gpus:
 	}
 }
 
-func ptrInt(v int) *int { return &v }
-
 func TestGetFanSpeedForTemperature_AsymmetricHysteresis(t *testing.T) {
 	// Rising requires exceeding max + hysteresis-up (5); falling switches
 	// immediately because hysteresis-down is explicitly 0.
 	ranges := []TemperatureRange{
-		{MinTemperature: 0, MaxTemperature: 40, FanSpeed: 30, HysteresisUp: ptrInt(5), HysteresisDown: ptrInt(0)},
-		{MinTemperature: 40, MaxTemperature: 100, FanSpeed: 70, HysteresisUp: ptrInt(5), HysteresisDown: ptrInt(0)},
+		{MinTemperature: 0, MaxTemperature: 40, FanSpeed: 30, HysteresisUp: new(5), HysteresisDown: new(0)},
+		{MinTemperature: 40, MaxTemperature: 100, FanSpeed: 70, HysteresisUp: new(5), HysteresisDown: new(0)},
 	}
 
 	tests := []struct {
@@ -962,7 +960,7 @@ func TestGetFanSpeedForTemperature_ExplicitZeroOverridesFallback(t *testing.T) {
 	// Hysteresis=5 would normally create a deadband in both directions, but
 	// an explicit hysteresis-up=0 makes the rising transition immediate.
 	ranges := []TemperatureRange{
-		{MinTemperature: 0, MaxTemperature: 40, FanSpeed: 30, Hysteresis: 5, HysteresisUp: ptrInt(0)},
+		{MinTemperature: 0, MaxTemperature: 40, FanSpeed: 30, Hysteresis: 5, HysteresisUp: new(0)},
 		{MinTemperature: 40, MaxTemperature: 100, FanSpeed: 70, Hysteresis: 5},
 	}
 

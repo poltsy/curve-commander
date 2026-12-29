@@ -331,8 +331,8 @@ func parseSourceAddress(ref string) (SourceSpec, error) {
 	// itself contains colons (0000:00:18.3).
 	// A key that names no real device is not a parse error: row resolution
 	// warns and disables it like any unknown hwmon.
-	if i := strings.LastIndex(ref, ":"); i > 0 && i < len(ref)-1 {
-		return SourceSpec{Kind: sourceHwmon, Hwmon: ref[:i], File: ref[i+1:]}, nil
+	if before, after, found := strings.CutLast(ref, ":"); found && before != "" && after != "" {
+		return SourceSpec{Kind: sourceHwmon, Hwmon: before, File: after}, nil
 	}
 	return SourceSpec{}, fmt.Errorf("cannot resolve %q: expected gpu:<uuid> or <hwmon-name>[@<device>]:tempN_input", ref)
 }

@@ -64,6 +64,7 @@ const sandbox = {
     createElement: () => makeEl(),
     createElementNS: () => makeEl(),
     createTextNode: (t) => ({ nodeType: 3, textContent: String(t) }),
+    body: makeEl(), // app.js appends its hidden color-picker input here
     documentElement: makeEl(),
   },
   localStorage: { getItem: () => null, setItem: () => {} },
