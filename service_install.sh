@@ -93,6 +93,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "$SYSTEM" -eq 1 && -n "$USER_OPT" ]]; then
+    echo "error: --user and --system are mutually exclusive" >&2
+    exit 1
+fi
+
 # --- build -------------------------------------------------------------------
 
 # Build both binaries if either is missing or any file the build consumes is
@@ -235,7 +240,7 @@ remove_system_daemon_unit() {
 # --- uninstall --------------------------------------------------------------------
 
 uninstall() {
-    local found=0 h u unit uid
+    local found=0 h u unit uid linger_note=0
 
     echo "==> Checking what is installed..."
 
@@ -253,8 +258,9 @@ uninstall() {
         fi
         rm -f "$unit"
         found=1
+        [[ "$u" == "$DAEMON_USER" ]] && linger_note=1
     done
-    if [[ -n "$DAEMON_USER" && -e "$(getent passwd "$DAEMON_USER" | cut -d: -f6)/.config/systemd/user/$USER_DAEMON_UNIT" ]]; then
+    if [[ "$linger_note" -eq 1 ]]; then
         echo "    (note: lingering may still be enabled for '$DAEMON_USER'; disable with: sudo loginctl disable-linger $DAEMON_USER)"
     fi
 
@@ -287,6 +293,13 @@ uninstall() {
         echo "Config was NOT removed: $CONFIG_DIR/config.yaml"
         echo "Delete it manually if you really want it gone."
     fi
+    # user-mode installs keep their config under the user's home
+    for h in /home/*; do
+        if [[ -d "$h/.config/curve-commander" ]]; then
+            echo "User-mode config was NOT removed: $h/.config/curve-commander/config.yaml"
+            echo "Delete it manually if you really want it gone."
+        fi
+    done
     # The curve-commander system user is left in place too: removing users
     # from a script is asking for trouble.
     if id -u "$SYSTEM_USER" >/dev/null 2>&1; then
@@ -301,6 +314,12 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
 fi
 
 # --- install ----------------------------------------------------------------------
+
+# in system mode create the daemon's user before the agent starts
+if [[ "$MODE" == "system" ]] && ! id -u "$SYSTEM_USER" >/dev/null 2>&1; then
+    echo "==> Creating system user '$SYSTEM_USER'..."
+    useradd --system --shell /usr/sbin/nologin "$SYSTEM_USER"
+fi
 
 remove_legacy_names
 
@@ -360,10 +379,6 @@ fi
 
 # 4. The daemon itself, per mode.
 if [[ "$MODE" == "system" ]]; then
-    if ! id -u "$SYSTEM_USER" >/dev/null 2>&1; then
-        echo "==> Creating system user '$SYSTEM_USER'..."
-        useradd --system --shell /usr/sbin/nologin "$SYSTEM_USER"
-    fi
     echo "==> Installing system daemon unit (User=$SYSTEM_USER)..."
     install -m644 "$SCRIPT_DIR/$SYSTEM_DAEMON_UNIT" "/etc/systemd/system/$SYSTEM_DAEMON_UNIT"
     systemctl daemon-reload
