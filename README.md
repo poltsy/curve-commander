@@ -245,8 +245,6 @@ These keys also appear inside `inputs:` entries and inside `curves:` entries.
 
  Using consecutive ranges with the **same `fan`** can produce a constant plateau spanning both (e.g. `max: 1 and speed: 50` + `max: 47 and speed: 50` holds 50 % up to 47 °C).
 
-All curve modes for the same ranges (`max: 30/45/60/75/80`, `fan: 15/30/50/70/80`).
-
 ![Fan curve modes](fan-curve-modes.png)
 
 ### Sample `config.yaml`:
