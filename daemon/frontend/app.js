@@ -29,6 +29,23 @@ function trashButton(title, onclick, cls) {
   return h('button', { class: cls, title, 'aria-label': title, onclick }, icon);
 }
 
+// A copy button, styled like the trash can
+function copyButton(title, onclick, cls) {
+  const icon = h('svg', { class: 'trash-ico', viewBox: '0 0 16 16', width: '14', height: '14', 'aria-hidden': 'true' },
+    svgEl('path', { d: 'M10.5 2.5h-8v8M5.5 5.5h8v8h-8z' }));
+  return h('button', { class: `${cls} copy`, title, 'aria-label': title, onclick }, icon);
+}
+
+// A free name for a duplicated card whose name is a config key (sources,
+// curves): "name copy", "name copy 2", ...; empty names stay empty
+const dupName = (base, taken) => {
+  if (!base) return base;
+  for (let i = 2; ; i++) {
+    const n = i === 2 ? `${base} copy` : `${base} copy ${i - 1}`;
+    if (!taken.includes(n)) return n;
+  }
+};
+
 function svgEl(tag, attrs, text) {
   const el = document.createElementNS(SVG_NS, tag);
   for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, v);
@@ -508,7 +525,13 @@ function curveCard(curve) {
       // type + gamma wraps as one unit: in gcurve mode gamma never sits
       // alone on its own row when type + gamma don't fit together
       h('span', { class: 'type-gamma' }, fld('type', kindSelect), gammaFld, invertBtn),
-      trashButton('delete this curve', () => {
+      copyButton('duplicate curve card', () => {
+        const copy = structuredClone(curve);
+        copy.name = dupName(curve.name, model.curves.map((c) => c.name));
+        model.curves.splice(model.curves.indexOf(curve) + 1, 0, copy);
+        renderAll();
+      }, 'del del-tr'),
+      trashButton('delete curve card', () => {
         if (referers.length && !confirm(`"${curve.name}" is referenced by ${referers.length} input(s). Delete anyway? (the inputs will fail validation until re-pointed)`)) return;
         model.curves.splice(model.curves.indexOf(curve), 1);
         renderAll();
@@ -596,7 +619,13 @@ function sourceCard(src, i) {
       ),
     addrRow,
     h('div', { class: 'row' }, fld('smoothing', smoothing), fld('power', power),
-      trashButton('delete source', () => { model.sources.splice(model.sources.indexOf(src), 1); renderAll(); }, 'del')),
+      copyButton('duplicate source card', () => {
+        const copy = structuredClone(src);
+        copy.name = dupName(src.name, model.sources.map((s) => s.name));
+        model.sources.splice(model.sources.indexOf(src) + 1, 0, copy);
+        renderAll();
+      }, 'del'),
+      trashButton('delete source card', () => { model.sources.splice(model.sources.indexOf(src), 1); renderAll(); }, 'del')),
   );
 }
 
@@ -611,7 +640,8 @@ function renderGpus() {
       h('label', {}, 'critical temp (°C)'), numInput(g.criticalTemp || '', 1, '', (v) => { g.criticalTemp = v; }),
       h('label', {}, 'power limit (W)'), numInput(g.limitPower || '', 0, '', (v) => { g.limitPower = v; }),
       h('label', {}, h('input', { type: 'checkbox', checked: g.killProcesses, onchange: (e) => { g.killProcesses = e.target.checked; } }), ' Terminate all GPU processes at critical temperature.'),
-      trashButton('delete this card', () => { model.gpus.splice(i, 1); renderAll(); }, 'del')),
+      copyButton('duplicate card', () => { model.gpus.splice(i + 1, 0, structuredClone(g)); renderAll(); }, 'del'),
+      trashButton('delete card', () => { model.gpus.splice(i, 1); renderAll(); }, 'del')),
   )));
   box.append(h('div', { class: 'card' },
     h('p', { class: 'hint' }, 'Optional GPU settings.'),
@@ -807,7 +837,8 @@ function fanCard(fan, fanIdx) {
       h('button', { class: 'tiny', onclick: () => manual(false) }, 'Set'),
       h('button', { class: 'tiny', onclick: () => manual(true) }, 'Release'),
       manualStatus,
-      trashButton('delete fan', () => { if (confirm(`Delete ${fanLabel(fan, fanIdx)}?`)) { model.fans.splice(fanIdx, 1); renderAll(); } }, 'del')),
+      copyButton('duplicate fan card', () => { model.fans.splice(fanIdx + 1, 0, structuredClone(fan)); renderAll(); }, 'del'),
+      trashButton('delete fan card', () => { if (confirm(`Delete ${fanLabel(fan, fanIdx)}?`)) { model.fans.splice(fanIdx, 1); renderAll(); } }, 'del')),
   );
 }
 
